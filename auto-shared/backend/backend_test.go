@@ -123,6 +123,7 @@ func TestSessionAbsent(t *testing.T) {
 		"no server running on /tmp/tmux-1002/default",
 		"error connecting to /tmp/tmux-1002/default (No such file or directory)",
 		"No server running on /tmp/tmux-0/default", // capitalised variant
+		"server exited unexpectedly",               // server shutting down mid-query
 	}
 	for _, msg := range absent {
 		if !sessionAbsent(msg) {

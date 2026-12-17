@@ -143,6 +143,9 @@ func sessionAbsent(msg string) bool {
 		"no server running",
 		"no such file or directory",
 		"error connecting to",
+		// A server that is shutting down while we ask answers one of these
+		// instead of "no server running". It is the same fact: no sessions.
+		"server exited unexpectedly",
 	} {
 		if strings.Contains(lower, s) {
 			return true
