@@ -1,0 +1,146 @@
+#!/bin/sh
+# Stub `claude` for auto-watch tests. No network, no model calls.
+#
+# Put this file first on PATH under the name `claude`. It accepts and ignores
+# the flags the real launch script passes (--dangerously-skip-permissions,
+# -p <prompt>), records each call, then misbehaves on demand.
+#
+# Mode, first match wins:
+#   1. $STUB_CLAUDE_MODE
+#   2. ./.stub-claude-mode          (file in the working directory)
+#   3. <dir of this file>/stub-claude-mode
+#   4. succeed
+# A tmux session does not reliably inherit the test's environment, and a claude
+# TaskDef runs in a fresh worktree, so (3) is the dependable choice for tests.
+#
+# Modes (optional argument after a colon):
+#   succeed               write stub-claude-output.txt in the cwd, exit 0
+#   fail[:CODE]           print output, exit CODE (default 1)
+#   hang                  sleep until killed
+#   empty-success         exit 0 having changed nothing
+#   die-silently[:SECS]   after SECS (default 1), SIGKILL the parent wrapper so
+#                         no exit-code file is written
+#   partial-exit-file[:SECS]  after SECS (default 1), create an empty exit-code
+#                         file next to the parent's launch.sh, then SIGKILL the
+#                         parent wrapper
+#   slow[:SECS]           run for SECS (default 5), then behave as succeed
+#
+# Each call is recorded in a new numbered directory under
+# ${STUB_CLAUDE_RECORD_DIR:-<dir of this file>/stub-claude-calls}:
+#   argv (NUL-terminated arguments), cwd, prompt, mode
+set -u
+
+self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+mode=${STUB_CLAUDE_MODE:-}
+if [ -z "$mode" ] && [ -f ./.stub-claude-mode ]; then
+	mode=$(cat ./.stub-claude-mode)
+fi
+if [ -z "$mode" ] && [ -f "$self_dir/stub-claude-mode" ]; then
+	mode=$(cat "$self_dir/stub-claude-mode")
+fi
+mode=$(printf '%s' "$mode" | tr -d ' \t\r\n')
+[ -n "$mode" ] || mode=succeed
+
+name=${mode%%:*}
+arg=
+case "$mode" in *:*) arg=${mode#*:} ;; esac
+
+# Record the call before doing anything that might kill us.
+record_root=${STUB_CLAUDE_RECORD_DIR:-$self_dir/stub-claude-calls}
+mkdir -p "$record_root"
+n=1
+until mkdir "$record_root/$n" 2>/dev/null; do
+	n=$((n + 1))
+	if [ "$n" -gt 100000 ]; then
+		echo "stub claude: cannot create a record directory under $record_root" >&2
+		exit 98
+	fi
+done
+record=$record_root/$n
+if [ "$#" -gt 0 ]; then
+	printf '%s\0' "$@" >"$record/argv"
+else
+	: >"$record/argv"
+fi
+pwd >"$record/cwd"
+printf '%s' "$mode" >"$record/mode"
+
+prompt=
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	-p | --print)
+		if [ "$#" -ge 2 ]; then
+			prompt=$2
+			shift
+		fi
+		;;
+	*) ;; # every other flag is accepted and ignored
+	esac
+	shift
+done
+printf '%s' "$prompt" >"$record/prompt"
+
+succeed() {
+	printf 'written by stub claude\n' >stub-claude-output.txt
+	echo "stub claude: succeeded"
+	exit 0
+}
+
+# Print the path of the launch.sh the parent wrapper is running.
+parent_launch_script() {
+	if [ -r "/proc/$PPID/cmdline" ]; then
+		tr '\0' '\n' <"/proc/$PPID/cmdline" | grep '/launch\.sh$' | head -n 1
+	else
+		ps -o args= -p "$PPID" | sed -n 's/^.* \(\/.*\/launch\.sh\)$/\1/p'
+	fi
+}
+
+case "$name" in
+succeed)
+	succeed
+	;;
+fail)
+	echo "stub claude: failing on purpose"
+	echo "stub claude: error output" >&2
+	exit "${arg:-1}"
+	;;
+hang)
+	echo "stub claude: hanging until killed"
+	while :; do sleep 1; done
+	;;
+empty-success)
+	exit 0
+	;;
+die-silently)
+	echo "stub claude: killing parent wrapper $PPID"
+	sleep "${arg:-1}"
+	kill -KILL "$PPID"
+	exit 0
+	;;
+partial-exit-file)
+	exit_file=${STUB_CLAUDE_EXIT_FILE:-}
+	if [ -z "$exit_file" ]; then
+		launch=$(parent_launch_script)
+		if [ -z "$launch" ]; then
+			echo "stub claude: parent $PPID is not running a launch.sh; set STUB_CLAUDE_EXIT_FILE to the exit-code path" >&2
+			exit 97
+		fi
+		exit_file=$(dirname -- "$launch")/exit-code
+	fi
+	echo "stub claude: leaving empty $exit_file and killing parent wrapper $PPID"
+	sleep "${arg:-1}"
+	: >"$exit_file"
+	kill -KILL "$PPID"
+	exit 0
+	;;
+slow)
+	echo "stub claude: running for ${arg:-5}s"
+	sleep "${arg:-5}"
+	succeed
+	;;
+*)
+	echo "stub claude: unknown mode '$mode'; use one of succeed, fail, hang, empty-success, die-silently, partial-exit-file, slow" >&2
+	exit 99
+	;;
+esac

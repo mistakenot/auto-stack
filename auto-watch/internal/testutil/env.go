@@ -119,3 +119,57 @@ func (e *Env) runGit(repoRoot string, args ...string) {
 		e.t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 	}
 }
+
+// PrivateTmux starts a tmux server of this test's own, points every tmux
+// command the test runs (in process or in a child) at it, and kills it when
+// the test ends. Call it before anything starts a session.
+//
+// TMUX must be cleared as well as TMUX_TMPDIR: tmux prefers the socket named
+// in TMUX, so a test run from inside a tmux pane would otherwise create its
+// sessions on, and tear down, the developer's live server.
+//
+// The server is started here, from an Env, on purpose: a session takes PATH
+// from the server, so the server must start after BinDir is first on PATH or a
+// test's stub executables would lose to the real ones.
+//
+// It holds a keepalive session and has remain-on-exit on globally. Without
+// them a task that exits within milliseconds takes its session, and the
+// server, away before TmuxBackend.Start has set remain-on-exit on it, and the
+// run fails at dispatch (auto-8aw.11). That race is not what these tests are
+// about, so it is taken out of play.
+func (e *Env) PrivateTmux() {
+	e.t.Helper()
+	// Not t.TempDir(): its path carries the test name and can exceed the
+	// length limit of a unix socket path.
+	dir, err := os.MkdirTemp("", "awtmux")
+	if err != nil {
+		e.t.Fatalf("create private tmux dir: %v", err)
+	}
+	e.t.Setenv("TMUX_TMPDIR", dir)
+	for _, name := range []string{"TMUX", "TMUX_PANE"} {
+		e.t.Setenv(name, "") // registers the restore
+		if err := os.Unsetenv(name); err != nil {
+			e.t.Fatalf("unset %s: %v", name, err)
+		}
+	}
+	// Name the socket outright below, so these commands can only ever reach
+	// the private server. It is the socket a bare `tmux` now resolves to.
+	socket := filepath.Join(dir, fmt.Sprintf("tmux-%d", os.Getuid()), "default")
+	// tmux makes this directory itself only when it picks the socket path.
+	if err := os.Mkdir(filepath.Dir(socket), 0o700); err != nil {
+		e.t.Fatalf("create private tmux socket dir: %v", err)
+	}
+	e.t.Cleanup(func() {
+		_ = exec.Command("tmux", "-S", socket, "kill-server").Run()
+		_ = os.RemoveAll(dir)
+	})
+	for _, args := range [][]string{
+		{"new-session", "-d", "-s", "test-keepalive", "while :; do sleep 3600; done"},
+		{"set-option", "-g", "remain-on-exit", "on"},
+	} {
+		cmd := exec.Command("tmux", append([]string{"-S", socket}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			e.t.Fatalf("start private tmux server (%v): %v\n%s", args, err, out)
+		}
+	}
+}
