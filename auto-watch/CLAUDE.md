@@ -45,6 +45,16 @@ Exit semantics are identical across adapters because the wrapper, not the adapte
 - `backend` — the execution backend name. Empty means the default (`tmux`). A non-empty value must match a registered backend name, else config validation reports an `unknown_backend` error.
 - `timeout` — a Go duration string (e.g. `30m`, `2h`) bounding a run. Empty means the 2h default. Validated with `time.ParseDuration`; must be `> 0`. A past-deadline run is stopped and failed with reason `timed_out`.
 
+## Cron Trigger evaluation
+
+A cron Trigger is evaluated level-based, not on the exact minute: it is due when the schedule's next due minute after `trigger_state.last_due_minute` is at or before the tick (`evaluateCron` in `internal/daemon/cron_catchup.go`). A tick that lands late — the daemon was down, restarting or busy — still fires it.
+
+- **Catch up once.** However many due minutes were missed, one fire is dispatched, `last_due_minute` moves to the latest due minute at or before the tick, and a `trigger_catch_up` event records `first_missed_due`, `latest_due`, `skipped` and `stale`.
+- **24h lookback.** When the oldest missed due minute is more than 24h old the event is a `warn` with `stale: true`, and `skipped` is a lower bound (only the last 24h are counted).
+- **First evaluation fires nothing for the past.** A Trigger with no stored state fires only if the tick is itself a due minute; otherwise the tick minute is stored as the starting cursor.
+- `onlyIfBranchHasChanged` is checked at the catch-up tick against `last_branch_sha`; an unchanged branch advances the cursor and fires nothing.
+- An edited `when` is read against the old cursor, so the first tick after an edit can fire once as a catch-up.
+
 ## Inspecting runs
 
 The `run` resource exposes stored runs. **JSON by default**, `--text` for a human-readable table/record.

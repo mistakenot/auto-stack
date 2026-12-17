@@ -946,20 +946,36 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 	if err != nil {
 		return err
 	}
-	if !state.LastDueMinute.IsZero() && state.LastDueMinute.Equal(tickMinute) {
-		// Already processed this minute — no event (Phase 3 noise reduction).
-		return nil
-	}
 	schedule, err := config.ParseCron(trigger.When)
 	if err != nil {
 		return err
 	}
-	prev := tickMinuteLocal.Add(-1 * time.Minute)
-	due := schedule.Next(prev).Equal(tickMinuteLocal)
-	if !due {
-		// Not due this minute — no event (Phase 3 noise reduction).
+	// Level-based: the Trigger is due when its next due minute after the stored
+	// last_due_minute is at or before this tick, so a tick that lands late (a
+	// slow dispatch, a restart, a suspended Host) still fires it, once.
+	var lastDueLocal time.Time
+	if !state.LastDueMinute.IsZero() {
+		lastDueLocal = state.LastDueMinute.In(time.Local)
+	}
+	eval := evaluateCron(schedule, lastDueLocal, tickMinuteLocal)
+	if eval.Baseline {
+		// First evaluation, not on a due minute: record where evaluation began so
+		// later ticks can catch up, and fire nothing for the past.
+		return s.Store.UpsertTriggerState(ctx, &model.TriggerStateRecord{
+			ProjectID:     projectID,
+			TriggerID:     triggerID,
+			LastDueMinute: tickMinute,
+			LastBranchSHA: state.LastBranchSHA,
+			UpdatedAt:     now,
+		})
+	}
+	if !eval.Due {
+		// Not due — no event (Phase 3 noise reduction).
 		return nil
 	}
+	// The cursor to store as last_due_minute: the latest due minute at or before
+	// this tick.
+	dueCursor := eval.Cursor.UTC()
 
 	currentSHA := ""
 	if trigger.OnlyIfBranchChanged != "" {
@@ -970,7 +986,7 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 			// Triggers: record a system_warning naming the branch and the git
 			// error, and skip this Trigger this tick. Only a store failure from
 			// logging it propagates.
-			return s.logEvent(ctx, &store.EventInput{
+			if logErr := s.logEvent(ctx, &store.EventInput{
 				Timestamp: now,
 				Level:     "warn",
 				EventType: "system_warning",
@@ -978,13 +994,24 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 				TriggerID: triggerID,
 				Message:   fmt.Sprintf("trigger %s: resolving branch %q failed; not firing", triggerID, trigger.OnlyIfBranchChanged),
 				Metadata:  map[string]any{"error": err.Error(), "branch": trigger.OnlyIfBranchChanged},
+			}); logErr != nil {
+				return logErr
+			}
+			// Advance the due cursor (keeping last_branch_sha) so the Trigger is
+			// retried at its next due minute, as before, not on every tick.
+			return s.Store.UpsertTriggerState(ctx, &model.TriggerStateRecord{
+				ProjectID:     projectID,
+				TriggerID:     triggerID,
+				LastDueMinute: dueCursor,
+				LastBranchSHA: state.LastBranchSHA,
+				UpdatedAt:     now,
 			})
 		}
 		if state.LastBranchSHA != "" && state.LastBranchSHA == currentSHA {
 			if err := s.Store.UpsertTriggerState(ctx, &model.TriggerStateRecord{
 				ProjectID:     projectID,
 				TriggerID:     triggerID,
-				LastDueMinute: tickMinute,
+				LastDueMinute: dueCursor,
 				LastBranchSHA: currentSHA,
 				UpdatedAt:     now,
 			}); err != nil {
@@ -1001,6 +1028,12 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 	// off, or whose Start fails. A plain cron advances no such cursor, so its skip
 	// semantics are unchanged (no owed fire; a Start failure still returns).
 	branchFilter := trigger.OnlyIfBranchChanged != ""
+
+	if eval.CatchUp {
+		if err := s.logCronCatchUp(ctx, now, projectID, triggerID, trigger.When, &eval); err != nil {
+			return err
+		}
+	}
 
 	taskIDs := append([]string(nil), trigger.Tasks...)
 	sort.Strings(taskIDs)
@@ -1060,7 +1093,16 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 				}
 				continue
 			}
-			return err
+			// The due minute is consumed even though this dispatch failed: store
+			// the cursor so the next tick does not fire the Trigger's other
+			// TaskDefs a second time as a catch-up.
+			return errors.Join(err, s.Store.UpsertTriggerState(ctx, &model.TriggerStateRecord{
+				ProjectID:     projectID,
+				TriggerID:     triggerID,
+				LastDueMinute: dueCursor,
+				LastBranchSHA: currentSHA,
+				UpdatedAt:     now,
+			}))
 		}
 	}
 
@@ -1069,9 +1111,35 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 	return s.Store.UpsertTriggerState(ctx, &model.TriggerStateRecord{
 		ProjectID:     projectID,
 		TriggerID:     triggerID,
-		LastDueMinute: tickMinute,
+		LastDueMinute: dueCursor,
 		LastBranchSHA: currentSHA,
 		UpdatedAt:     now,
+	})
+}
+
+// logCronCatchUp records that a cron Trigger is firing late, and how many due
+// minutes it collapses into this one fire.
+func (s *Service) logCronCatchUp(ctx context.Context, now time.Time, projectID, triggerID, when string, eval *cronEvaluation) error {
+	level := "info"
+	message := fmt.Sprintf("trigger %s: catching up a missed due minute; firing once, skipping %d more", triggerID, eval.Skipped)
+	if eval.Stale {
+		level = "warn"
+		message = fmt.Sprintf("trigger %s: stale catch-up, due more than %s ago; firing once, skipping at least %d more", triggerID, cronCatchUpLookback, eval.Skipped)
+	}
+	return s.logEvent(ctx, &store.EventInput{
+		Timestamp: now,
+		Level:     level,
+		EventType: "trigger_catch_up",
+		ProjectID: projectID,
+		TriggerID: triggerID,
+		Message:   message,
+		Metadata: map[string]any{
+			"cron":             when,
+			"first_missed_due": eval.FirstMissed.UTC().Format(time.RFC3339),
+			"latest_due":       eval.Cursor.UTC().Format(time.RFC3339),
+			"skipped":          eval.Skipped,
+			"stale":            eval.Stale,
+		},
 	})
 }
 
