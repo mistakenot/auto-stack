@@ -72,7 +72,9 @@ func (t *Tmux) Start(ctx context.Context, spec *StartSpec) (Binding, error) {
 	return binding, nil
 }
 
-// Status reports the run's liveness: the exit-code file first, then the session.
+// Status reports the run's liveness: the exit-code file first, then the
+// session, then whether the session's pane is still alive. A session left with
+// a dead pane and no recorded exit is lost, and is removed.
 func (t *Tmux) Status(ctx context.Context, binding Binding, runDir string) (Status, error) {
 	code, exited, err := ReadExit(runDir)
 	if err != nil {
@@ -85,9 +87,33 @@ func (t *Tmux) Status(ctx context.Context, binding Binding, runDir string) (Stat
 	if err != nil {
 		return Status{}, err
 	}
-	if exists {
+	if !exists {
+		return Status{State: StatusLost}, nil
+	}
+	// remain-on-exit keeps the session after its command ends, so a surviving
+	// session is not proof of a live run: a launch wrapper that was killed
+	// before writing the exit-code file leaves a session whose pane is dead.
+	dead, err := t.paneDead(ctx, binding.Target)
+	if err != nil {
+		return Status{}, err
+	}
+	if !dead {
 		return Status{State: StatusRunning}, nil
 	}
+	// A healthy wrapper writes the exit-code file and then exits, so it may
+	// have finished between the first read and the pane check: read again
+	// before calling the run lost.
+	code, exited, err = ReadExit(runDir)
+	if err != nil {
+		return Status{}, err
+	}
+	if exited {
+		return Status{State: StatusExited, ExitCode: code}, nil
+	}
+	// Nothing runs in the session any more and the caller does not Stop a lost
+	// run, so remove the leftover here or it would outlive the run for good.
+	// Best effort: if the kill fails the next Status finds the dead pane again.
+	_ = t.kill(ctx, binding.Target)
 	return Status{State: StatusLost}, nil
 }
 
@@ -114,6 +140,29 @@ func (t *Tmux) hasSession(ctx context.Context, session string) (bool, error) {
 			return false, nil
 		}
 		return false, fmt.Errorf("check tmux session %s: %w: %s", session, err, out)
+	}
+	return true, nil
+}
+
+// paneDead reports whether the session's command has ended: every pane it has
+// is dead. A session that vanished while being asked counts as dead, since
+// either way nothing is running in it.
+func (t *Tmux) paneDead(ctx context.Context, session string) (bool, error) {
+	out, err := t.run(ctx, "list-panes", "-s", "-t", session, "-F", "#{pane_dead}")
+	if err != nil {
+		if sessionAbsent(out) {
+			return true, nil
+		}
+		return false, fmt.Errorf("check tmux panes of %s: %w: %s", session, err, out)
+	}
+	panes := strings.Fields(out)
+	if len(panes) == 0 {
+		return false, nil
+	}
+	for _, pane := range panes {
+		if pane != "1" {
+			return false, nil
+		}
 	}
 	return true, nil
 }
