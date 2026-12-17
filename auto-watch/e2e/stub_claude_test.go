@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -20,9 +19,8 @@ import (
 	"github.com/mistakenot/auto-watch/internal/testutil/stubclaude"
 )
 
-// One test per stub claude mode, each showing what the daemon does today when
-// its agent behaves that way. Two modes wedge the run; those tests are marked
-// expected-failing with the bead that fixes them (see expectedFailing).
+// One test per stub claude mode, each showing what the daemon does when its
+// agent behaves that way.
 
 const stubTaskPrompt = "Tidy the docs folder."
 
@@ -174,18 +172,6 @@ func (r *stubRun) startRun() stubclaude.Call {
 
 func exitCode(event stubEvent) any { return event.Metadata["exit_code"] }
 
-// expectedFailing marks a test that asserts behaviour the daemon does not have
-// yet. Pass the unmet expectation as desired: while it is unmet the test is
-// skipped, naming the bead that fixes it; once it is met the test fails, so
-// the marker is removed in the fixing change.
-func expectedFailing(t *testing.T, beadID string, desired error) {
-	t.Helper()
-	if desired == nil {
-		t.Fatalf("expected-failing test now passes: %s looks fixed, so remove the expectedFailing marker", beadID)
-	}
-	t.Skipf("EXPECTED FAILURE, fixed by %s: %v", beadID, desired)
-}
-
 func TestStubClaudeSucceedCompletesRun(t *testing.T) {
 	r := newStubRun(t, stubclaude.ModeSucceed)
 	call := r.startRun()
@@ -226,8 +212,8 @@ func TestStubClaudeFailFailsRun(t *testing.T) {
 	}
 }
 
-// Today an agent that exits 0 having done nothing is indistinguishable from
-// one that did its work: the run is completed.
+// An agent that exits 0 having done nothing is indistinguishable from one that
+// did its work: the run is completed.
 func TestStubClaudeEmptySuccessCompletesRun(t *testing.T) {
 	r := newStubRun(t, stubclaude.ModeEmptySuccess)
 	call := r.startRun()
@@ -247,8 +233,8 @@ func TestStubClaudeEmptySuccessCompletesRun(t *testing.T) {
 	}
 }
 
-// An exit-code file that exists but is empty is handled today: the run fails
-// as interrupted, with no exit code.
+// An exit-code file that exists but is empty fails the run as interrupted,
+// with no exit code.
 func TestStubClaudePartialExitFileFailsRunAsInterrupted(t *testing.T) {
 	r := newStubRun(t, stubclaude.ModePartialExitFile)
 	r.startRun()
@@ -273,32 +259,46 @@ func TestStubClaudeSlowStaysRunningThenCompletes(t *testing.T) {
 	}
 }
 
-// wedged ticks a day later (off the cron minute) and reports whether the run
-// is still without a terminal event.
-func (r *stubRun) wedged() error {
+// tickPastDeadline ticks a day later (off the cron minute), well past the
+// default run deadline, and returns the run's terminal event.
+func (r *stubRun) tickPastDeadline() stubEvent {
 	r.t.Helper()
-	later := r.start.Add(24*time.Hour + 30*time.Minute)
-	r.tick(later)
-	r.tick(later.Add(time.Minute))
-	if _, ok := r.terminal(); ok {
-		return nil
+	r.tick(r.start.Add(24*time.Hour + 30*time.Minute))
+	event, ok := r.terminal()
+	if !ok {
+		r.t.Fatalf("the run is still running a day later; events: %+v", r.events())
 	}
-	return errors.New("the run is still running a day later, with no task_failed event, and blocks its TaskDef")
+	return event
 }
 
-// Today a hung agent leaves its run running forever.
-func TestStubClaudeHangIsReaped(t *testing.T) {
+// A hung agent is left alone under its deadline, then stopped and failed as
+// timed out.
+func TestStubClaudeHangIsReapedAtDeadline(t *testing.T) {
 	r := newStubRun(t, stubclaude.ModeHang)
 	r.startRun()
-	expectedFailing(t, "auto-8aw.4", r.wedged())
+	r.tick(r.start.Add(time.Minute))
+	if event, ok := r.terminal(); ok {
+		t.Fatalf("hung run ended under its deadline: %+v", event)
+	}
+	event := r.tickPastDeadline()
+	if event.EventType != "task_failed" || event.Metadata["reason"] != "timed_out" || exitCode(event) != nil {
+		t.Fatalf("want task_failed, reason timed_out, no exit code; got %+v", event)
+	}
 }
 
-// Today a run whose wrapper dies before writing its exit-code file stays
-// running forever: the session outlives the wrapper (remain-on-exit), and
-// nothing notices that its process is gone.
-func TestStubClaudeDieSilentlyIsReaped(t *testing.T) {
+// A run whose wrapper dies before writing its exit-code file keeps its session
+// (remain-on-exit), so it still counts as running; the deadline is what ends
+// it.
+func TestStubClaudeDieSilentlyIsReapedAtDeadline(t *testing.T) {
 	r := newStubRun(t, stubclaude.ModeDieSilently)
 	r.startRun()
 	time.Sleep(2 * time.Second) // the stub kills its wrapper after 1s
-	expectedFailing(t, "auto-8aw.4", r.wedged())
+	r.tick(r.start.Add(time.Minute))
+	if event, ok := r.terminal(); ok {
+		t.Fatalf("run ended under its deadline: %+v", event)
+	}
+	event := r.tickPastDeadline()
+	if event.EventType != "task_failed" || event.Metadata["reason"] != "timed_out" || exitCode(event) != nil {
+		t.Fatalf("want task_failed, reason timed_out, no exit code; got %+v", event)
+	}
 }
