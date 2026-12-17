@@ -24,6 +24,7 @@ func TestStartOnceLaunchesTmuxTaskAndLogsCompletion(t *testing.T) {
 	}
 
 	env := testutil.NewEnv(t)
+	env.PrivateTmux()
 	env.WriteExecutable("claude", "#!/usr/bin/env bash\nexit 0\n")
 	repoRoot := env.NewRepo("demo")
 	if _, _, code := env.RunCLI(repoRoot, "init"); code != 0 {
@@ -180,6 +181,7 @@ func TestStartOnceFileCreatedTriggerSeedsAndFires(t *testing.T) {
 	}
 
 	env := testutil.NewEnv(t)
+	env.PrivateTmux()
 	env.WriteExecutable("claude", "#!/usr/bin/env bash\nexit 0\n")
 	repoRoot := env.NewRepo("demo")
 	if _, _, code := env.RunCLI(repoRoot, "init"); code != 0 {
