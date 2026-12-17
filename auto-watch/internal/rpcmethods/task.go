@@ -56,6 +56,9 @@ type RunView struct {
 	ErrorMessage  string `json:"error_message,omitempty"`
 	StartedAt     string `json:"started_at"`
 	CompletedAt   string `json:"completed_at,omitempty"`
+
+	// AgentSessionID is the Session id the daemon launched the agent with.
+	AgentSessionID string `json:"agent_session_id,omitempty"`
 }
 
 type OutputParams struct {
@@ -256,6 +259,7 @@ func runToView(r *model.RunRecord) RunView {
 		ErrorMessage:  r.ErrorMessage,
 		StartedAt:     r.StartedAt.UTC().Format(time.RFC3339),
 	}
+	v.AgentSessionID = r.AgentSessionID
 	if !r.CompletedAt.IsZero() {
 		v.CompletedAt = r.CompletedAt.UTC().Format(time.RFC3339)
 	}

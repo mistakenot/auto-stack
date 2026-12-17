@@ -64,6 +64,10 @@ type Service struct {
 	hub           *bus.Hub
 	workerWG      sync.WaitGroup
 	retentionDays int
+	// defaultBackend is the Host-level default Backend name (the global watch
+	// setting default_backend) used for a TaskDef with no backend field. Empty
+	// means the registry default (tmux).
+	defaultBackend string
 
 	// backoff tracks per-(Project, TaskDef) consecutive failures so a broken
 	// task does not redispatch every tick. Keyed by projectID:taskID. Guarded by
@@ -126,6 +130,36 @@ func New(db *store.Store, backends *backend.Registry, output io.Writer, now func
 		retentionDays:      defaultRetentionDays,
 		backoff:            map[string]*backoffState{},
 		configWarningsSeen: map[string]bool{},
+	}
+}
+
+// SetDefaultBackend sets the Host-level default Backend used for a TaskDef
+// with no backend field. An empty name restores the registry default (tmux).
+// A name that is not registered is rejected, so a typo fails at startup rather
+// than on every dispatch.
+func (s *Service) SetDefaultBackend(name string) error {
+	name = strings.TrimSpace(name)
+	if name != "" && !s.Backends.Has(name) {
+		return fmt.Errorf("unknown default backend %q; registered backends: %s", name, strings.Join(s.Backends.Names(), ", "))
+	}
+	s.defaultBackend = name
+	return nil
+}
+
+// annotate pushes a run's display state to its Backend when the Backend can
+// show one (the optional backend.Annotator; tmux cannot). It is best-effort by
+// contract: the result is discarded, so a display failure never fails or
+// changes a run.
+func (s *Service) annotate(ctx context.Context, run *model.RunRecord, state backend.DisplayState, message string) {
+	if run.BackendTarget == "" {
+		return
+	}
+	b, ok := s.Backends.Get(run.Backend)
+	if !ok {
+		return
+	}
+	if a, ok := b.(backend.Annotator); ok {
+		_ = a.Annotate(ctx, backend.Binding{Manager: run.Backend, Target: run.BackendTarget}, state, message)
 	}
 }
 
@@ -641,6 +675,11 @@ func (s *Service) finishRun(ctx context.Context, run *model.RunRecord, now time.
 		Metadata:  meta,
 	})
 	s.emitWatchTask(ctx, watchType, &fresh, u.exitCode, u.journalMsg, u.reason)
+	display := backend.DisplayDone
+	if u.state == model.RunFailed {
+		display = backend.DisplayFailed
+	}
+	s.annotate(ctx, &fresh, display, u.journalMsg)
 	return logErr
 }
 
@@ -1349,6 +1388,9 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	promptFile := filepath.Join(runDir, "prompt.txt")
 	outputPath := filepath.Join(runDir, "output.log")
 	exitPath := filepath.Join(runDir, "exit-code")
+	// agentSessionID is assigned by the daemon, not discovered from the
+	// Backend, so the run row links to its Session whichever Backend runs it.
+	agentSessionID := ""
 
 	switch task.Type {
 	case "bash":
@@ -1356,6 +1398,10 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 			return s.failRun(ctx, &run, worktreePath, fmt.Errorf("write command.txt: %w", err))
 		}
 	case "claude":
+		agentSessionID, err = runner.NewSessionID()
+		if err != nil {
+			return s.failRun(ctx, &run, worktreePath, err)
+		}
 		branch, err = gitx.DefaultBranch(run.ProjectPath)
 		if err != nil {
 			return s.failRun(ctx, &run, worktreePath, err)
@@ -1392,7 +1438,7 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	// Compose the inner bash/claude command; the shared launch wrapper owns the
 	// completion contract (tee into output.log, atomic exit-code file), so exit
 	// semantics are identical across every Backend.
-	innerCmd, err := runner.InnerCommand(task.Type)
+	innerCmd, err := runner.InnerCommand(task.Type, agentSessionID)
 	if err != nil {
 		return s.failRun(ctx, &run, worktreePath, err)
 	}
@@ -1408,16 +1454,25 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	}
 
 	sessionName := runner.ScheduledRunName(run.ID, run.TaskID)
-	b, ok := s.Backends.Get(task.Backend)
+	// A TaskDef with no backend field uses the Host default (default_backend),
+	// which itself falls back to the registry default when unset.
+	backendName := strings.TrimSpace(task.Backend)
+	if backendName == "" {
+		backendName = s.defaultBackend
+	}
+	b, ok := s.Backends.Get(backendName)
 	if !ok {
-		return s.failRun(ctx, &run, worktreePath, fmt.Errorf("unknown backend %q", task.Backend))
+		return s.failRun(ctx, &run, worktreePath, fmt.Errorf("unknown backend %q", backendName))
 	}
 	binding, startErr := b.Start(ctx, &backend.StartSpec{
-		Name:         sessionName,
-		WorkDir:      workDir,
-		LaunchScript: launchScript,
-		RunDir:       runDir,
-		Owner:        run.ProjectID,
+		Name:           sessionName,
+		WorkDir:        workDir,
+		LaunchScript:   launchScript,
+		RunDir:         runDir,
+		Owner:          run.ProjectID,
+		ProjectPath:    run.ProjectPath,
+		Label:          fmt.Sprintf("%s #%d", run.TaskID, run.ID),
+		AgentSessionID: agentSessionID,
 	})
 	// ErrStartUncertain: the adapter created a run but could not confirm whether
 	// the launched command is alive. Record the Binding and keep the run running
@@ -1436,15 +1491,16 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	}
 	deadline := run.StartedAt.Add(timeout)
 	if err := s.Store.UpdateRunStarted(ctx, run.ID, &store.RunStartUpdate{
-		SessionName:   binding.Target,
-		RuntimeDir:    runDir,
-		OutputPath:    outputPath,
-		ExitPath:      exitPath,
-		WorktreePath:  worktreePath,
-		Branch:        branch,
-		Backend:       binding.Manager,
-		BackendTarget: binding.Target,
-		DeadlineAt:    deadline,
+		SessionName:    binding.Target,
+		RuntimeDir:     runDir,
+		OutputPath:     outputPath,
+		ExitPath:       exitPath,
+		WorktreePath:   worktreePath,
+		Branch:         branch,
+		Backend:        binding.Manager,
+		BackendTarget:  binding.Target,
+		DeadlineAt:     deadline,
+		AgentSessionID: agentSessionID,
 	}); err != nil {
 		_ = b.Stop(ctx, binding)
 		return s.failRun(ctx, &run, worktreePath, err)
@@ -1488,7 +1544,11 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	run.SessionName = binding.Target
 	run.WorktreePath = worktreePath
 	run.Branch = branch
+	run.Backend = binding.Manager
+	run.BackendTarget = binding.Target
+	run.AgentSessionID = agentSessionID
 	s.emitWatchTask(ctx, bus.TypeWatchTaskStarted, &run, nil, "task started", "")
+	s.annotate(ctx, &run, backend.DisplayWorking, "task started")
 	return nil
 }
 

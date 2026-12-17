@@ -304,3 +304,118 @@ func TestMigrateV3IsIdempotent(t *testing.T) {
 		t.Fatalf("deadline_at round-trip failed: got %v, want %v", run.DeadlineAt, deadline)
 	}
 }
+
+// TestMigrateV4AddsAgentSessionID: migrating a pre-v4 database adds the
+// agent_session_id column and records schema version 4; rows written before it
+// read back with no Session id; a started run round-trips the id the daemon
+// assigned; and a second Migrate is a no-op that keeps the data.
+func TestMigrateV4AddsAgentSessionID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "logs.sqlite")
+	writeV2Runs(t, path)
+
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate to v4: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	defer func() { _ = raw.Close() }()
+	var columns, versions int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name = 'agent_session_id'`).Scan(&columns); err != nil {
+		t.Fatalf("inspect columns: %v", err)
+	}
+	if columns != 1 {
+		t.Fatalf("agent_session_id column count = %d, want 1", columns)
+	}
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 4`).Scan(&versions); err != nil {
+		t.Fatalf("inspect schema version: %v", err)
+	}
+	if versions != 1 {
+		t.Fatalf("schema version 4 recorded %d times, want 1", versions)
+	}
+
+	legacy, err := db.ListRunsByStates(ctx, model.RunCompleted, model.RunFailed, model.RunRunning)
+	if err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(legacy) != 3 {
+		t.Fatalf("expected 3 preserved runs, got %d", len(legacy))
+	}
+	for i := range legacy {
+		if legacy[i].AgentSessionID != "" {
+			t.Errorf("run %d agent_session_id = %q, want empty on a pre-v4 row", legacy[i].ID, legacy[i].AgentSessionID)
+		}
+	}
+
+	const sessionID = "3f2b8c1e-5a4d-4e6f-9a1b-2c3d4e5f6a7b"
+	started := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	withID, err := db.ReserveRun(ctx, &store.ReserveRunInput{
+		ProjectID: "demo", ProjectPath: "/repo", TriggerID: "daily", TriggerType: "cron",
+		TaskID: "review", TaskType: "claude", ResourceKey: "v4-claude", StartedAt: started,
+	})
+	if err != nil {
+		t.Fatalf("reserve claude run: %v", err)
+	}
+	if err := db.UpdateRunStarted(ctx, withID, &store.RunStartUpdate{
+		SessionName: "autowatch-run-9--review", Backend: "tmux", BackendTarget: "autowatch-run-9--review",
+		AgentSessionID: sessionID,
+	}); err != nil {
+		t.Fatalf("start claude run: %v", err)
+	}
+	withoutID, err := db.ReserveRun(ctx, &store.ReserveRunInput{
+		ProjectID: "demo", ProjectPath: "/repo", TriggerID: "daily", TriggerType: "cron",
+		TaskID: "etl", TaskType: "bash", ResourceKey: "v4-bash", StartedAt: started,
+	})
+	if err != nil {
+		t.Fatalf("reserve bash run: %v", err)
+	}
+	if err := db.UpdateRunStarted(ctx, withoutID, &store.RunStartUpdate{
+		SessionName: "autowatch-run-10--etl", Backend: "tmux", BackendTarget: "autowatch-run-10--etl",
+	}); err != nil {
+		t.Fatalf("start bash run: %v", err)
+	}
+
+	// A second Migrate is a no-op: same data, still one version row.
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("second migrate: %v", err)
+	}
+	got, err := db.GetRun(ctx, withID)
+	if err != nil {
+		t.Fatalf("get claude run: %v", err)
+	}
+	if got.AgentSessionID != sessionID {
+		t.Fatalf("agent_session_id = %q, want %q", got.AgentSessionID, sessionID)
+	}
+	bash, err := db.GetRun(ctx, withoutID)
+	if err != nil {
+		t.Fatalf("get bash run: %v", err)
+	}
+	if bash.AgentSessionID != "" {
+		t.Fatalf("bash run agent_session_id = %q, want empty", bash.AgentSessionID)
+	}
+	// Every read path selects the column: the list query must agree with GetRun.
+	running, err := db.ListRunsByStates(ctx, model.RunRunning)
+	if err != nil {
+		t.Fatalf("list running: %v", err)
+	}
+	found := false
+	for i := range running {
+		if running[i].ID == withID {
+			found = running[i].AgentSessionID == sessionID
+		}
+	}
+	if !found {
+		t.Fatalf("list did not return the claude run with its Session id: %+v", running)
+	}
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 4`).Scan(&versions); err != nil || versions != 1 {
+		t.Fatalf("schema version 4 rows after second migrate = %d (err %v), want 1", versions, err)
+	}
+}

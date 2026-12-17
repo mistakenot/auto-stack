@@ -253,6 +253,101 @@ func TestStartPreflightRunsDespiteBadProjectAndMissingTools(t *testing.T) {
 	}
 }
 
+// startOnceWithDefaultBackend runs `auto watch start --once` on a Host whose
+// global watch settings carry the given default_backend, with one registered
+// Project whose bash TaskDef has no backend field and fires every minute. The
+// registry holds the real tmux Backend (never started here unless the default
+// is ignored) plus a fake named "fake".
+func startOnceWithDefaultBackend(t *testing.T, defaultBackend string) (fake *backendtest.Fake, home, stderr string, err error) {
+	t.Helper()
+	gitPath, lookErr := exec.LookPath("git")
+	if lookErr != nil {
+		t.Skip("git not available")
+	}
+	home = t.TempDir()
+	t.Setenv("HOME", home)
+	if _, _, _, hostErr := watchconfig.EnsureHostFile(); hostErr != nil {
+		t.Fatalf("ensure host file: %v", hostErr)
+	}
+	repo := filepath.Join(t.TempDir(), "proj")
+	initGitRepoAt(t, gitPath, repo)
+	writeTestFile(t, filepath.Join(repo, ".auto", "watch", "project.json"),
+		`{"id":"proj","tasks":{"run-it":{"type":"bash","command":"echo ok"}},`+
+			`"triggers":{"m":{"type":"cron","when":"* * * * *","tasks":["run-it"]}}}`)
+	regPath, pathErr := watchconfig.ProjectsPath()
+	if pathErr != nil {
+		t.Fatalf("projects path: %v", pathErr)
+	}
+	writeTestFile(t, regPath, fmt.Sprintf(`{"projects":[{"id":"proj","path":%q}]}`, repo))
+	settingsPath, pathErr := watchconfig.SettingsPath()
+	if pathErr != nil {
+		t.Fatalf("settings path: %v", pathErr)
+	}
+	writeTestFile(t, settingsPath, fmt.Sprintf(`{"default_backend":%q}`, defaultBackend))
+
+	// Keep the real tmux off PATH: if the default were ignored the run would
+	// fail to start rather than touch a tmux server.
+	binDir := t.TempDir()
+	if linkErr := os.Symlink(gitPath, filepath.Join(binDir, "git")); linkErr != nil {
+		t.Fatal(linkErr)
+	}
+	t.Setenv("PATH", binDir)
+
+	fake = backendtest.New(0)
+	fake.NameVal = "fake"
+	var out, errOut bytes.Buffer
+	application := app.New(&out, &errOut)
+	application.CWD = repo
+	application.Backends = backend.NewRegistry(&backend.Tmux{}, fake)
+	rootCmd := cli.NewRootCmd(application)
+	rootCmd.SetArgs([]string{"start", "--once"})
+	err = rootCmd.ExecuteContext(context.Background())
+	return fake, home, errOut.String(), err
+}
+
+// TestStartUsesDefaultBackendSetting: a TaskDef with no backend field runs on
+// the Backend named by the global watch setting default_backend.
+func TestStartUsesDefaultBackendSetting(t *testing.T) {
+	fake, home, stderr, err := startOnceWithDefaultBackend(t, "fake")
+	if err != nil {
+		t.Fatalf("start --once: %v\nstderr: %s", err, stderr)
+	}
+	if fake.StartCount() != 1 {
+		t.Fatalf("fake backend starts = %d, want 1\nstderr: %s", fake.StartCount(), stderr)
+	}
+	db, err := store.Open(filepath.Join(home, ".auto", "watch", "logs.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	runs, err := db.ListRunsByStates(context.Background(), model.RunPending, model.RunRunning, model.RunCompleted, model.RunFailed)
+	if err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(runs) != 1 || runs[0].Backend != "fake" || runs[0].State != model.RunCompleted {
+		t.Fatalf("want one completed run on the fake backend, got %+v", runs)
+	}
+}
+
+// TestStartFailsFastOnUnknownDefaultBackend: an unknown default_backend stops
+// the start before any run is dispatched, naming the setting, the file, and
+// the registered Backends.
+func TestStartFailsFastOnUnknownDefaultBackend(t *testing.T) {
+	fake, home, stderr, err := startOnceWithDefaultBackend(t, "zellij")
+	if err == nil {
+		t.Fatalf("start must fail on an unknown default_backend\nstderr: %s", stderr)
+	}
+	msg := err.Error()
+	for _, want := range []string{"unknown_backend", "default_backend", "zellij", "fake, tmux", filepath.Join(home, ".auto", "watch", "settings.json")} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error should contain %q, got:\n%s", want, msg)
+		}
+	}
+	if fake.StartCount() != 0 {
+		t.Fatalf("no run may start when the default backend is invalid, got %d", fake.StartCount())
+	}
+}
+
 func initGitRepoAt(t *testing.T, gitPath, dir string) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {

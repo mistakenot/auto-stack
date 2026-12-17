@@ -48,7 +48,7 @@ func startLaunch(t *testing.T, mode string) *launch {
 		exitPath: filepath.Join(runDir, "exit-code"),
 		output:   filepath.Join(runDir, "output.log"),
 	}
-	command, err := runner.InnerCommand("claude")
+	command, err := runner.InnerCommand("claude", "")
 	if err != nil {
 		t.Fatal(err)
 	}

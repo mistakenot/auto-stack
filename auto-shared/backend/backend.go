@@ -48,7 +48,20 @@ type StartSpec struct {
 	RunDir string
 	// Owner tags the run so a future reconcile can tell whose run a stray
 	// session is (Q-3). Adapters that can tag (tmux's @auto_owner) should.
+	// List(ctx, owner) reads it back.
 	Owner string
+	// ProjectPath is the Project's primary checkout. WorkDir may be a worktree
+	// of it; an adapter that groups runs under their Project (herdr) needs the
+	// primary path. tmux ignores it.
+	ProjectPath string
+	// Label is a short human-readable display name for the run. Adapters with
+	// a visible surface (herdr's sidebar) show it; tmux ignores it.
+	Label string
+	// AgentSessionID is the Session id the caller assigned to the agent the
+	// run launches (empty for a run that launches no agent). It is already
+	// baked into the launch command; adapters that can show or link a Session
+	// use it, tmux ignores it.
+	AgentSessionID string
 }
 
 // StatusState is the liveness verdict for a run.
@@ -89,6 +102,50 @@ type Backend interface {
 	// Stop terminates the run's session. Stopping an already-absent session is
 	// not an error.
 	Stop(ctx context.Context, binding Binding) error
+	// Find returns the Binding of the run started under name (StartSpec.Name)
+	// if the manager still holds it. The bool is false, with a nil error, when
+	// the manager has no such run — including when the manager itself is not
+	// running. A run whose command exited but whose session the manager kept
+	// is still found; Stop removes it.
+	Find(ctx context.Context, name string) (Binding, bool, error)
+	// List returns the Binding of every run the manager holds that was started
+	// with StartSpec.Owner equal to owner, sorted by Target. No runs (or no
+	// running manager) is an empty result, not an error.
+	List(ctx context.Context, owner string) ([]Binding, error)
+}
+
+// DisplayState is the state of a run as shown to a person by a manager that
+// has a visible surface. It is display only: liveness and completion are
+// always decided by Status, never by what was last annotated.
+type DisplayState string
+
+const (
+	// DisplayWorking means the run is making progress.
+	DisplayWorking DisplayState = "working"
+	// DisplayBlocked means the run is alive but waiting on something.
+	DisplayBlocked DisplayState = "blocked"
+	// DisplayDone means the run finished successfully.
+	DisplayDone DisplayState = "done"
+	// DisplayFailed means the run finished unsuccessfully.
+	DisplayFailed DisplayState = "failed"
+)
+
+// Valid reports whether s is one of the four display states.
+func (s DisplayState) Valid() bool {
+	switch s {
+	case DisplayWorking, DisplayBlocked, DisplayDone, DisplayFailed:
+		return true
+	}
+	return false
+}
+
+// Annotator is an optional capability for adapters over a manager that can
+// show a run's state to a person (herdr's sidebar): push a display state and a
+// short message for a run. It is discovered by type assertion; tmux does not
+// implement it. Callers treat it as best-effort — an Annotate error must never
+// fail or otherwise change a run.
+type Annotator interface {
+	Annotate(ctx context.Context, binding Binding, state DisplayState, message string) error
 }
 
 // TextSender is an optional capability for adapters over interactive panes:

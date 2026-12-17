@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 )
@@ -94,6 +95,68 @@ func (t *Tmux) Status(ctx context.Context, binding Binding, runDir string) (Stat
 // Stop kills the run's session. An already-absent session is not an error.
 func (t *Tmux) Stop(ctx context.Context, binding Binding) error {
 	return t.kill(ctx, binding.Target)
+}
+
+// Find reports the session named name, matched exactly (tmux's own -t lookup
+// also accepts a prefix, which would confuse run 1 with run 10).
+func (t *Tmux) Find(ctx context.Context, name string) (Binding, bool, error) {
+	sessions, err := t.sessions(ctx)
+	if err != nil {
+		return Binding{}, false, err
+	}
+	for _, s := range sessions {
+		if s.name == name {
+			return Binding{Manager: t.Name(), Target: s.name}, true, nil
+		}
+	}
+	return Binding{}, false, nil
+}
+
+// List returns the sessions whose @auto_owner tag (set at Start) equals owner.
+// An empty owner matches nothing, so sessions this adapter never tagged are
+// never claimed.
+func (t *Tmux) List(ctx context.Context, owner string) ([]Binding, error) {
+	if owner == "" {
+		return nil, nil
+	}
+	sessions, err := t.sessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []Binding
+	for _, s := range sessions {
+		if s.owner == owner {
+			out = append(out, Binding{Manager: t.Name(), Target: s.name})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Target < out[j].Target })
+	return out, nil
+}
+
+type tmuxSession struct {
+	name  string
+	owner string
+}
+
+// sessions lists every session on the server with its @auto_owner tag (empty
+// when untagged). No server is no sessions, not an error — see sessionAbsent.
+func (t *Tmux) sessions(ctx context.Context) ([]tmuxSession, error) {
+	out, err := t.run(ctx, "list-sessions", "-F", "#{session_name}\t#{@auto_owner}")
+	if err != nil {
+		if sessionAbsent(out) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list tmux sessions: %w: %s", err, out)
+	}
+	var sessions []tmuxSession
+	for line := range strings.SplitSeq(out, "\n") {
+		if line == "" {
+			continue
+		}
+		name, owner, _ := strings.Cut(line, "\t")
+		sessions = append(sessions, tmuxSession{name: name, owner: owner})
+	}
+	return sessions, nil
 }
 
 func (t *Tmux) kill(ctx context.Context, session string) error {

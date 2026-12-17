@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -182,8 +183,31 @@ func TestStubClaudeSucceedCompletesRun(t *testing.T) {
 	}
 	// The daemon passes the permission-bypass flag and the prompt, wrapped in
 	// its context block, and runs the agent in a worktree of its own.
-	if len(call.Argv) != 3 || !reflect.DeepEqual(call.Argv[:2], []string{"--dangerously-skip-permissions", "-p"}) || call.Argv[2] != call.Prompt {
-		t.Errorf("argv = %q, want [--dangerously-skip-permissions -p <prompt>]", call.Argv)
+	// The daemon also assigns the agent its Session id up front.
+	if len(call.Argv) != 5 || !reflect.DeepEqual([]string{call.Argv[0], call.Argv[1], call.Argv[3]}, []string{"--dangerously-skip-permissions", "--session-id", "-p"}) || call.Argv[4] != call.Prompt {
+		t.Fatalf("argv = %q, want [--dangerously-skip-permissions --session-id <uuid> -p <prompt>]", call.Argv)
+	}
+	// The run row carries exactly the id the agent was launched with, in both
+	// the list and the get rung.
+	launchedWith := call.Argv[2]
+	var rows []struct {
+		ID             int64   `json:"id"`
+		AgentSessionID *string `json:"agent_session_id"`
+	}
+	if err := json.Unmarshal([]byte(r.cli("run", "list")), &rows); err != nil {
+		t.Fatalf("unmarshal run list: %v", err)
+	}
+	if len(rows) != 1 || rows[0].AgentSessionID == nil || *rows[0].AgentSessionID != launchedWith {
+		t.Fatalf("run list agent_session_id = %+v, want %q (the id claude was launched with)", rows, launchedWith)
+	}
+	var got struct {
+		AgentSessionID *string `json:"agent_session_id"`
+	}
+	if err := json.Unmarshal([]byte(r.cli("run", "get", strconv.FormatInt(rows[0].ID, 10))), &got); err != nil {
+		t.Fatalf("unmarshal run get: %v", err)
+	}
+	if got.AgentSessionID == nil || *got.AgentSessionID != launchedWith {
+		t.Fatalf("run get agent_session_id = %v, want %q", got.AgentSessionID, launchedWith)
 	}
 	for _, want := range []string{"<autowatch-context>", "TRIGGER_ID: due-now", "BRANCH: main", stubTaskPrompt} {
 		if !strings.Contains(call.Prompt, want) {
