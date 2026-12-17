@@ -22,9 +22,12 @@ The daemon runs an in-process `bus.Hub`. Connected RPC peers can call `bus.subsc
 
 A run's execution is **pluggable**, not welded to tmux. The daemon drives every run through the stdlib-only execution port in `auto-shared/backend` rather than talking to a session manager directly:
 
-- `backend.Backend` is the port: `Name()`, `Start(ctx, *StartSpec) (Binding, error)`, `Status(ctx, binding, runDir) (Status, error)`, and `Stop(ctx, binding)`. A `Binding` is the opaque `(Manager, Target)` pair that says where a run executes (the same vocabulary auto-mail uses); nothing physical beyond that pair is derivable from it.
+- `backend.Backend` is the port: `Name()`, `Start(ctx, *StartSpec) (Binding, error)`, `Status(ctx, binding, runDir) (Status, error)`, `Stop(ctx, binding)`, `Find(ctx, name) (Binding, bool, error)` and `List(ctx, owner) ([]Binding, error)`. A `Binding` is the opaque `(Manager, Target)` pair that says where a run executes (the same vocabulary auto-mail uses); nothing physical beyond that pair is derivable from it.
 - `backend.Status` reports liveness as `StatusState` — `StatusRunning`, `StatusExited` (with `ExitCode *int`, nil when the exit was recorded but the code is unknown), or `StatusLost` (vanished without completing).
 - `backend.Registry` (`NewRegistry(...backends)`, `Get(name)`) resolves a backend by name. The empty name resolves to the default, `backend.DefaultBackendName` = `"tmux"`, so configs with no `backend` field keep working. The one shipped adapter is `backend.Tmux` (`Name()` → `"tmux"`).
+- `Find` returns the Binding of the run started under a name (`runner.ScheduledRunName`) if the manager still holds it; `List` returns every run the manager holds for an owner (the `StartSpec.Owner` a run was started with — the Project id; tmux stores it as the `@auto_owner` session option). No such run, and no running manager, are an empty result, never an error. A run whose command exited but whose session the manager kept is still found until `Stop`.
+- `StartSpec` also carries `ProjectPath` (the Project's primary checkout, where `WorkDir` may be a worktree of it), `Label` (a display name) and `AgentSessionID` (see below). tmux ignores all three; they exist for adapters with a visible surface.
+- `backend.Annotator` is an optional capability, found by type assertion: `Annotate(ctx, binding, state, message)` pushes a display state (`working` | `blocked` | `done` | `failed`) for a run. tmux does not implement it. The daemon calls it when a run starts and when it reaches a terminal state, best-effort: its error is discarded and never fails or changes a run. Liveness always comes from `Status`, never from what was annotated.
 - `backend.ErrStartUncertain` is returned by `Start` alongside a valid `Binding` when the adapter created a run but could not confirm the launched command is alive. The caller records the binding and lets `Status` and the deadline own it, so a possibly-live command is never re-dispatched.
 
 ### The shared completion contract
@@ -34,18 +37,32 @@ Exit semantics are identical across adapters because the wrapper, not the adapte
 ### Adding a backend adapter
 
 1. Add **one new file** in `auto-shared/backend` (e.g. `ntm.go`) with a type implementing `backend.Backend`. It is stdlib-only — `auto-shared/go.mod` carries no `require`, so no third-party imports.
-2. Implement only `Start` / `Status` / `Stop` liveness — the completion contract (`WriteLaunchScript` / `ReadExit`, the atomic exit-code file) is shared, so the adapter never re-implements exit handling.
-3. For an interactive pane manager that can accept input (ntm, herdr), also implement the optional `backend.TextSender` interface (`SendText(ctx, binding, text)`); it is discovered by type assertion. (It is deliberately not named `Sender`, which would collide with mail's caller-identity `Sender`.)
+2. Implement `Start` / `Status` / `Stop` liveness plus `Find` / `List` — the completion contract (`WriteLaunchScript` / `ReadExit`, the atomic exit-code file) is shared, so the adapter never re-implements exit handling.
+3. For an interactive pane manager that can accept input (ntm, herdr), also implement the optional `backend.TextSender` interface (`SendText(ctx, binding, text)`); it is discovered by type assertion. A manager that can show run state implements the optional `backend.Annotator` the same way. (It is deliberately not named `Sender`, which would collide with mail's caller-identity `Sender`.)
 4. Register it in `app.New` by passing it to `backend.NewRegistry(&backend.Tmux{}, &backend.Ntm{}, ...)`. No daemon changes are needed; a `TaskDef` selects it by name.
 
 ### TaskDef `backend` and `timeout`
 
 `TaskDef` (in `internal/model/types.go`) gained two optional fields:
 
-- `backend` — the execution backend name. Empty means the default (`tmux`). A non-empty value must match a registered backend name, else config validation reports an `unknown_backend` error.
+- `backend` — the execution backend name. Empty means the Host default: the global watch setting `default_backend` if set, else `tmux`. A non-empty value must match a registered backend name, else config validation reports an `unknown_backend` error.
 - `timeout` — a Go duration string (e.g. `30m`, `2h`) bounding a run. Empty means the 2h default. Validated with `time.ParseDuration`; must be `> 0`. A past-deadline run is stopped and failed with reason `timed_out`.
 
 Both are set with `auto watch task create --timeout <duration> --backend <name>` (create replaces the TaskDef whole, so an omitted flag resets to the default) and shown by `auto watch task list` as `backend` / `timeout` (empty string in JSON, `-` in text, means the default).
+
+### Host default: `default_backend`
+
+`~/.auto/watch/settings.json` (`config.SettingsPath()`, optional) holds Host-level watch settings. Its one field today:
+
+```json
+{ "default_backend": "tmux" }
+```
+
+A TaskDef with no `backend` field runs on this Backend; a TaskDef's own `backend` always wins; with neither, tmux. The Backend is never auto-detected. The daemon reads the setting once at `auto watch start`, so restart the daemon after changing it. An unknown value stops the start with an `unknown_backend` error naming the registered Backends and the file to fix.
+
+### Agent Session id
+
+For a claude run the daemon assigns the Session id itself (a random UUID) before `Start`, launches the agent with `claude --session-id <uuid>`, and stores the id in the `agent_session_id` column on the run (store schema v4), so a run row links to its Session on any Backend. It is shown as `agent_session_id` in `run list`, `run get` and the RPC run payload; bash runs and runs from before v4 have none (`null` in the CLI JSON).
 
 ## Cron Trigger evaluation
 
@@ -62,7 +79,7 @@ A cron Trigger is evaluated level-based, not on the exact minute: it is due when
 The `run` resource exposes stored runs. **JSON by default**, `--text` for a human-readable table/record.
 
 - `auto watch run list` — runs newest first; metadata rung (ids + the fields you scan first). Filters: `--state` (pending|running|completed|failed), `--task`, `--trigger`, `--project`, `--reason` (a failure reason, see below), and `--since` (duration like `30m`/`2h` or an ISO timestamp). `--state` and `--reason` validate against their closed vocabularies and fail fast listing the valid values.
-- `auto watch run get <id>` — one run, full fidelity: every stored field plus `binding{manager,target}`, `runtime_dir`, `output_path`, `exit_path`, `deadline_at`, and a byte-capped `output_tail`. A missing id prints `run <id> not found — list runs with: auto watch run list` and exits non-zero.
+- `auto watch run get <id>` — one run, full fidelity: every stored field plus `binding{manager,target}`, `agent_session_id`, `runtime_dir`, `output_path`, `exit_path`, `deadline_at`, and a byte-capped `output_tail`. A missing id prints `run <id> not found — list runs with: auto watch run list` and exits non-zero.
 
 **Failure reasons** (a failed run's `failure_reason`, the `--reason` filter values, and the `watch.task.failed` bus `reason`): `exit_nonzero`, `session_lost`, `timed_out`, `start_failed`, `exit_unrecorded`, `backend_unavailable`, `cancelled`.
 

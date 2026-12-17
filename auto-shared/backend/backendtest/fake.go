@@ -1,13 +1,16 @@
 // Package backendtest provides a scriptable fake backend.Backend for tests. It
 // replaces the ad-hoc per-test fakes that implemented the old tmux-shaped
 // interface, and lets a test drive a run's Status (running / exited N / lost)
-// and inject errors from Start, Status and Stop without needing tmux.
+// and inject errors from Start, Status and Stop without needing tmux. It also
+// holds the runs it started so Find and List answer like a real manager, and
+// records every Annotate call (it implements the optional backend.Annotator).
 package backendtest
 
 import (
 	"context"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"sync"
 
@@ -37,9 +40,28 @@ type Fake struct {
 	// (used to model ErrStartUncertain, which carries a Binding).
 	startBinding *backend.Binding
 
+	// findErr/listErr/annotateErr are injected per-call errors.
+	findErr     error
+	listErr     error
+	annotateErr error
+
 	starts []backend.StartSpec
 	stops  []backend.Binding
+	// held maps the Target of every run the fake still holds to its owner: a
+	// run is held from a Start that returned a Binding until Stop, whether or
+	// not its command has exited (as tmux keeps an exited session).
+	held        map[string]string
+	annotations []Annotation
 }
+
+// Annotation is one recorded Annotate call.
+type Annotation struct {
+	Binding backend.Binding
+	State   backend.DisplayState
+	Message string
+}
+
+var _ backend.Annotator = (*Fake)(nil)
 
 // New returns a Fake that completes every run it starts with the given exit
 // code (the common "run succeeds / fails with code N" case).
@@ -121,10 +143,12 @@ func (f *Fake) Start(_ context.Context, spec *backend.StartSpec) (backend.Bindin
 	f.starts = append(f.starts, *spec)
 	if f.startErr != nil {
 		if f.startBinding != nil {
+			f.hold(f.startBinding.Target, spec.Owner)
 			return *f.startBinding, f.startErr
 		}
 		return backend.Binding{}, f.startErr
 	}
+	f.hold(spec.Name, spec.Owner)
 	if f.exitCode != nil && spec.RunDir != "" {
 		path := filepath.Join(spec.RunDir, backend.ExitCodeFile)
 		_ = os.WriteFile(path, []byte(strconv.Itoa(*f.exitCode)+"\n"), 0o644) //nolint:gosec // test artifact
@@ -161,7 +185,90 @@ func (f *Fake) Stop(_ context.Context, binding backend.Binding) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.stops = append(f.stops, binding)
+	if f.stopErr == nil {
+		delete(f.held, binding.Target)
+	}
 	return f.stopErr
+}
+
+// hold records a run as held. The caller holds f.mu.
+func (f *Fake) hold(target, owner string) {
+	if f.held == nil {
+		f.held = map[string]string{}
+	}
+	f.held[target] = owner
+}
+
+// Find implements backend.Backend over the runs the fake holds. A fake set to
+// lost holds nothing, matching Status.
+func (f *Fake) Find(_ context.Context, name string) (backend.Binding, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.findErr != nil {
+		return backend.Binding{}, false, f.findErr
+	}
+	if _, ok := f.held[name]; !ok || f.lost {
+		return backend.Binding{}, false, nil
+	}
+	return backend.Binding{Manager: f.Name(), Target: name}, true, nil
+}
+
+// List implements backend.Backend: the held runs started with the given owner,
+// sorted by Target.
+func (f *Fake) List(_ context.Context, owner string) ([]backend.Binding, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	if owner == "" || f.lost {
+		return nil, nil
+	}
+	var out []backend.Binding
+	for target, o := range f.held {
+		if o == owner {
+			out = append(out, backend.Binding{Manager: f.Name(), Target: target})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Target < out[j].Target })
+	return out, nil
+}
+
+// Annotate implements backend.Annotator: it records the call and returns the
+// injected error, if any.
+func (f *Fake) Annotate(_ context.Context, binding backend.Binding, state backend.DisplayState, message string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.annotations = append(f.annotations, Annotation{Binding: binding, State: state, Message: message})
+	return f.annotateErr
+}
+
+// SetFindErr injects a Find error.
+func (f *Fake) SetFindErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.findErr = err
+}
+
+// SetListErr injects a List error.
+func (f *Fake) SetListErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listErr = err
+}
+
+// SetAnnotateErr injects an Annotate error.
+func (f *Fake) SetAnnotateErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.annotateErr = err
+}
+
+// Annotations returns a copy of the recorded Annotate calls, oldest first.
+func (f *Fake) Annotations() []Annotation {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]Annotation(nil), f.annotations...)
 }
 
 // Starts returns a copy of the recorded Start specs.

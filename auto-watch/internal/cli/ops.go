@@ -91,6 +91,16 @@ func newStartCmd(application *app.App) *cobra.Command {
 			hub := bus.NewHub()
 			service := daemon.New(db, application.Backends, cmd.OutOrStdout(), application.Now, hub)
 			service.SetRetentionDays(retentionDays)
+			// Host-level default Backend. Unlike a bad TaskDef, which the tick
+			// skips per entry, a bad default would misroute every TaskDef with
+			// no backend field, so it is a usage error that stops the start.
+			defaultBackend, err := loadDefaultBackend(application.Backends.Names())
+			if err != nil {
+				return &ExitError{Code: 1, Err: err}
+			}
+			if err := service.SetDefaultBackend(defaultBackend); err != nil {
+				return &ExitError{Code: 1, Err: err}
+			}
 			if once {
 				if err := writePIDMetadata(); err != nil {
 					return &ExitError{Code: 1, Err: err}
@@ -707,4 +717,19 @@ func writePIDMetadataWithAddrs(rpcAddr, hookAddr string) error {
 		"hookAddr":  hookAddr,
 	}
 	return textout.WriteJSONFile(pidPath, payload)
+}
+
+// loadDefaultBackend reads default_backend from the global watch settings and
+// validates it against the registered Backend names. Empty means "not set".
+func loadDefaultBackend(backends []string) (string, error) {
+	settings, err := config.LoadSettings()
+	if err != nil {
+		return "", fmt.Errorf("load global watch settings: %w; fix or remove the file", err)
+	}
+	if errs := config.ValidateSettings(settings, backends); len(errs) > 0 {
+		path, _ := config.SettingsPath()
+		return "", fmt.Errorf("global watch settings are invalid:\n%s\nset default_backend in %s to one of: %s, or remove it to use %s",
+			textout.FormatValidationErrors(errs), path, strings.Join(backends, ", "), model.DefaultBackend)
+	}
+	return settings.DefaultBackend, nil
 }

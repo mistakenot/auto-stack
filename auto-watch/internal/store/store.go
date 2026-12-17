@@ -43,6 +43,9 @@ type RunStartUpdate struct {
 	Backend       string
 	BackendTarget string
 	DeadlineAt    time.Time
+	// AgentSessionID is the Session id the daemon assigned to the agent this
+	// run launches. Empty for a run that launches no agent (stored as NULL).
+	AgentSessionID string
 }
 
 type EventInput struct {
@@ -194,6 +197,28 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.migrateRunsV3(ctx); err != nil {
 		return err
 	}
+	// v4: the daemon-assigned agent Session id on runs. Forward-only, same
+	// column-add pattern as v3.
+	return s.migrateRunsV4(ctx)
+}
+
+// migrateRunsV4 adds the agent_session_id column to the runs table if it is
+// not already present, then records schema version 4. Rows written before v4,
+// and runs that launch no agent, keep NULL and read back with an empty
+// AgentSessionID.
+func (s *Store) migrateRunsV4(ctx context.Context) error {
+	existing, err := s.runsColumns(ctx)
+	if err != nil {
+		return err
+	}
+	if _, ok := existing["agent_session_id"]; !ok {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE runs ADD COLUMN agent_session_id TEXT`); err != nil {
+			return fmt.Errorf("add runs column agent_session_id: %w", err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version) VALUES (4)`); err != nil {
+		return fmt.Errorf("record schema version 4: %w", err)
+	}
 	return nil
 }
 
@@ -290,7 +315,7 @@ func (s *Store) GetRun(ctx context.Context, id int64) (model.RunRecord, error) {
 		id, project_id, project_path, trigger_id, trigger_type, task_id, task_type,
 		resource_key, branch, state, session_name, runtime_dir, output_path, exit_path,
 		worktree_path, started_at, completed_at, exit_code, error_message,
-		backend, backend_target, deadline_at, failure_reason
+		backend, backend_target, deadline_at, failure_reason, agent_session_id
 	FROM runs WHERE id = ?`, id)
 	return scanRun(row)
 }
@@ -302,7 +327,7 @@ func (s *Store) GetRun(ctx context.Context, id int64) (model.RunRecord, error) {
 func (s *Store) UpdateRunStarted(ctx context.Context, id int64, update *RunStartUpdate) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE runs
 	SET state = ?, session_name = ?, runtime_dir = ?, output_path = ?, exit_path = ?, worktree_path = ?, branch = ?,
-		backend = ?, backend_target = ?, deadline_at = ?
+		backend = ?, backend_target = ?, deadline_at = ?, agent_session_id = ?
 	WHERE id = ? AND state = 'pending'`,
 		string(model.RunRunning),
 		nullIfEmpty(update.SessionName),
@@ -314,6 +339,7 @@ func (s *Store) UpdateRunStarted(ctx context.Context, id int64, update *RunStart
 		nullIfEmpty(update.Backend),
 		nullIfEmpty(update.BackendTarget),
 		nullableTime(update.DeadlineAt),
+		nullIfEmpty(update.AgentSessionID),
 		id,
 	)
 	if err != nil {
@@ -607,7 +633,7 @@ func (s *Store) ListRunsByStates(ctx context.Context, states ...model.RunState) 
 		id, project_id, project_path, trigger_id, trigger_type, task_id, task_type,
 		resource_key, branch, state, session_name, runtime_dir, output_path, exit_path,
 		worktree_path, started_at, completed_at, exit_code, error_message,
-		backend, backend_target, deadline_at, failure_reason
+		backend, backend_target, deadline_at, failure_reason, agent_session_id
 	FROM runs
 	WHERE state IN (%s)
 	ORDER BY started_at ASC`, strings.Join(placeholders, ","))
@@ -644,7 +670,7 @@ func (s *Store) listRunsWhere(ctx context.Context, where string, args ...any) ([
 		id, project_id, project_path, trigger_id, trigger_type, task_id, task_type,
 		resource_key, branch, state, session_name, runtime_dir, output_path, exit_path,
 		worktree_path, started_at, completed_at, exit_code, error_message,
-		backend, backend_target, deadline_at, failure_reason
+		backend, backend_target, deadline_at, failure_reason, agent_session_id
 	FROM runs
 	WHERE %s
 	ORDER BY started_at ASC`, where)
@@ -738,7 +764,7 @@ func (s *Store) ListRunsFiltered(ctx context.Context, filter *RunListFilter) ([]
 		id, project_id, project_path, trigger_id, trigger_type, task_id, task_type,
 		resource_key, branch, state, session_name, runtime_dir, output_path, exit_path,
 		worktree_path, started_at, completed_at, exit_code, error_message,
-		backend, backend_target, deadline_at, failure_reason
+		backend, backend_target, deadline_at, failure_reason, agent_session_id
 	FROM runs
 	WHERE %s
 	ORDER BY started_at DESC, id DESC`, where)
@@ -980,6 +1006,7 @@ func scanRun(scanner interface{ Scan(dest ...any) error }) (model.RunRecord, err
 	var backendTarget sql.NullString
 	var deadlineAt sql.NullString
 	var failureReason sql.NullString
+	var agentSessionID sql.NullString
 	var startedAt string
 	var state string
 	if err := scanner.Scan(
@@ -1006,6 +1033,7 @@ func scanRun(scanner interface{ Scan(dest ...any) error }) (model.RunRecord, err
 		&backendTarget,
 		&deadlineAt,
 		&failureReason,
+		&agentSessionID,
 	); err != nil {
 		return model.RunRecord{}, fmt.Errorf("scan run: %w", err)
 	}
@@ -1057,6 +1085,9 @@ func scanRun(scanner interface{ Scan(dest ...any) error }) (model.RunRecord, err
 	}
 	if failureReason.Valid {
 		record.FailureReason = failureReason.String
+	}
+	if agentSessionID.Valid {
+		record.AgentSessionID = agentSessionID.String
 	}
 	return record, nil
 }

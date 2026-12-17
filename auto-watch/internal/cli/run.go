@@ -57,6 +57,9 @@ type runListRow struct {
 	Backend       string  `json:"backend"`
 	StartedAt     string  `json:"started_at"`
 	CompletedAt   *string `json:"completed_at"`
+	// AgentSessionID is the Session id the daemon launched the agent with;
+	// null for a run that launched no agent.
+	AgentSessionID *string `json:"agent_session_id"`
 }
 
 // runBinding mirrors the opaque (manager, target) pair the run executed on.
@@ -91,6 +94,9 @@ type runJSON struct {
 	WorktreePath  *string    `json:"worktree_path"`
 	ErrorMessage  string     `json:"error_message"`
 	OutputTail    string     `json:"output_tail"`
+	// AgentSessionID is the Session id the daemon launched the agent with;
+	// null for a run that launched no agent.
+	AgentSessionID *string `json:"agent_session_id"`
 }
 
 func newRunCmd(application *app.App) *cobra.Command {
@@ -237,6 +243,10 @@ func toRunListRow(run *model.RunRecord) runListRow {
 		completed := run.CompletedAt.UTC().Format(runTimeLayout)
 		row.CompletedAt = &completed
 	}
+	if run.AgentSessionID != "" {
+		id := run.AgentSessionID
+		row.AgentSessionID = &id
+	}
 	return row
 }
 
@@ -280,11 +290,15 @@ func toRunJSON(run *model.RunRecord) runJSON {
 		worktree := run.WorktreePath
 		out.WorktreePath = &worktree
 	}
+	if run.AgentSessionID != "" {
+		id := run.AgentSessionID
+		out.AgentSessionID = &id
+	}
 	return out
 }
 
 func writeRunListText(w interface{ Write([]byte) (int, error) }, rows []runListRow) {
-	fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", "ID", "STATE", "TASK", "TRIGGER", "PROJECT", "BACKEND", "REASON", "STARTED")
+	fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", "ID", "STATE", "TASK", "TRIGGER", "PROJECT", "BACKEND", "REASON", "SESSION", "STARTED")
 	for i := range rows {
 		row := rows[i]
 		reason := "-"
@@ -295,8 +309,12 @@ func writeRunListText(w interface{ Write([]byte) (int, error) }, rows []runListR
 		if row.ExitCode != nil {
 			exit = " exit=" + strconv.Itoa(*row.ExitCode)
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s%s\n",
-			row.ID, row.State, row.Task, row.Trigger, row.Project, row.Backend, reason, row.StartedAt, exit)
+		session := "-"
+		if row.AgentSessionID != nil {
+			session = *row.AgentSessionID
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s%s\n",
+			row.ID, row.State, row.Task, row.Trigger, row.Project, row.Backend, reason, session, row.StartedAt, exit)
 	}
 }
 
@@ -318,6 +336,7 @@ func writeRunGetText(w interface{ Write([]byte) (int, error) }, run *runJSON) {
 		{"completed_at", strOrNull(run.CompletedAt)},
 		{"deadline_at", strOrNull(run.DeadlineAt)},
 		{"binding", fmt.Sprintf("%s/%s", run.Binding.Manager, run.Binding.Target)},
+		{"agent_session_id", strOrNull(run.AgentSessionID)},
 		{"runtime_dir", run.RuntimeDir},
 		{"output_path", run.OutputPath},
 		{"exit_path", run.ExitPath},

@@ -94,6 +94,10 @@ type RunRecord struct {
 	DeadlineAt *time.Time `json:"deadline_at,omitempty"`
 	// FailureReason classifies a failed run (set in a later phase).
 	FailureReason string `json:"failure_reason,omitempty"`
+	// AgentSessionID is the Session id the daemon assigned to the agent this
+	// run launched (`claude --session-id`), so a run row links to its Session
+	// on any Backend. Empty for bash runs and rows written before v4.
+	AgentSessionID string `json:"agent_session_id,omitempty"`
 }
 
 // OwedFireRecord is a Trigger fire that was recorded but could not be dispatched

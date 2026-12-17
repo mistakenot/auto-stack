@@ -79,7 +79,8 @@ func seedRuns(t *testing.T) runFixture {
 		OutputPath: failedLog, ExitPath: "/runs/2/exit-code",
 		WorktreePath: "/repo/.auto/watch/worktrees/2", Branch: "feature/x",
 		Backend: "tmux", BackendTarget: "autowatch-run-2--review",
-		DeadlineAt: base.Add(2*time.Minute + 2*time.Hour),
+		DeadlineAt:     base.Add(2*time.Minute + 2*time.Hour),
+		AgentSessionID: seedAgentSessionID,
 	})
 	ok, err = db.MarkRunFailedWithReason(ctx, failedC, nil, base.Add(5*time.Minute), "session vanished", "session_lost")
 	if err != nil || !ok {
@@ -98,6 +99,9 @@ func seedRuns(t *testing.T) runFixture {
 
 	return runFixture{env: env, completedB: completedB, failedC: failedC, running: running, failedLog: failedLog}
 }
+
+// seedAgentSessionID is the Session id the seeded claude run was launched with.
+const seedAgentSessionID = "3f2b8c1e-5a4d-4e6f-9a1b-2c3d4e5f6a7b"
 
 func reserveStart(t *testing.T, db *store.Store, in *store.ReserveRunInput, start *store.RunStartUpdate) int64 {
 	t.Helper()
@@ -140,8 +144,16 @@ func TestRunListJSONKeysAndOrder(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("expected 3 rows, got %d:\n%s", len(rows), stdout)
 	}
-	wantKeys := []string{"id", "project", "trigger", "task", "state", "failure_reason", "exit_code", "backend", "started_at", "completed_at"}
+	wantKeys := []string{"id", "project", "trigger", "task", "state", "failure_reason", "exit_code", "backend", "started_at", "completed_at", "agent_session_id"}
 	assertExactKeys(t, rows[0], wantKeys)
+	// A bash run launched no agent: agent_session_id is explicit null. The
+	// claude run (row 1) carries the id it was launched with.
+	if got := string(rows[0]["agent_session_id"]); got != "null" {
+		t.Fatalf("bash run agent_session_id should be null, got %s", got)
+	}
+	if got := string(rows[1]["agent_session_id"]); got != `"`+seedAgentSessionID+`"` {
+		t.Fatalf("claude run agent_session_id = %s, want %q", got, seedAgentSessionID)
+	}
 
 	// Newest first: the running run (started +10m) is row 0.
 	if got := string(rows[0]["state"]); got != `"running"` {
@@ -219,8 +231,12 @@ func TestRunGetFullProjection(t *testing.T) {
 		"task_type", "resource_key", "branch", "state", "failure_reason", "exit_code",
 		"started_at", "completed_at", "deadline_at", "binding", "runtime_dir",
 		"output_path", "exit_path", "worktree_path", "error_message", "output_tail",
+		"agent_session_id",
 	}
 	assertExactKeys(t, obj, wantKeys)
+	if got := string(obj["agent_session_id"]); got != `"`+seedAgentSessionID+`"` {
+		t.Fatalf("agent_session_id = %s, want %q", got, seedAgentSessionID)
+	}
 
 	// Binding is the opaque (manager, target) pair.
 	var binding struct{ Manager, Target string }
@@ -302,7 +318,7 @@ func TestRunGetText(t *testing.T) {
 	if json.Unmarshal([]byte(stdout), &obj) == nil {
 		t.Fatalf("--text output must not be JSON:\n%s", stdout)
 	}
-	for _, want := range []string{"state: failed", "failure_reason: session_lost", "binding: tmux/autowatch-run-2--review"} {
+	for _, want := range []string{"state: failed", "failure_reason: session_lost", "binding: tmux/autowatch-run-2--review", "agent_session_id: " + seedAgentSessionID} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("expected %q in --text record:\n%s", want, stdout)
 		}
@@ -318,6 +334,9 @@ func TestRunListText(t *testing.T) {
 	}
 	if strings.HasPrefix(strings.TrimSpace(stdout), "[") {
 		t.Fatalf("--text output must not be a JSON array:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "SESSION") || !strings.Contains(stdout, seedAgentSessionID) {
+		t.Fatalf("expected a SESSION column carrying the claude run's Session id:\n%s", stdout)
 	}
 	if !strings.Contains(stdout, "STATE") || !strings.Contains(stdout, "run-etl") {
 		t.Fatalf("expected a table header and run rows:\n%s", stdout)

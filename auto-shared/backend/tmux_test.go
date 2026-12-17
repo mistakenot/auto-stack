@@ -199,6 +199,125 @@ func TestTmuxStopAbsentIsNil(t *testing.T) {
 	}
 }
 
+// startNamed starts a long-lived tmux run under an explicit name and owner.
+func startNamed(t *testing.T, tm *Tmux, name, owner string) Binding {
+	t.Helper()
+	runDir := t.TempDir()
+	script, err := WriteLaunchScript(&LaunchSpec{
+		RunDir:     runDir,
+		WorkDir:    runDir,
+		Command:    "sleep 30",
+		OutputPath: filepath.Join(runDir, "output.log"),
+		ExitPath:   filepath.Join(runDir, ExitCodeFile),
+	})
+	if err != nil {
+		t.Fatalf("WriteLaunchScript: %v", err)
+	}
+	binding, err := tm.Start(context.Background(), &StartSpec{
+		Name: name, WorkDir: runDir, LaunchScript: script, RunDir: runDir, Owner: owner,
+		// Fields tmux ignores must not disturb Start.
+		ProjectPath: runDir, Label: "label with spaces", AgentSessionID: "0b9d1c1e-0000-4000-8000-000000000001",
+	})
+	if err != nil {
+		t.Fatalf("Start %s: %v", name, err)
+	}
+	t.Cleanup(func() { _ = tm.Stop(context.Background(), binding) })
+	return binding
+}
+
+func TestTmuxFind(t *testing.T) {
+	requireTmux(t)
+	ctx := context.Background()
+	tm := &Tmux{}
+
+	// No server yet: nothing found, and not an error.
+	if _, ok, err := tm.Find(ctx, "autowatch-run-1--etl"); err != nil || ok {
+		t.Fatalf("Find with no server = found %v, err %v; want not found", ok, err)
+	}
+
+	// Run 10 shares run 1's name as a prefix: Find must match exactly.
+	b10 := startNamed(t, tm, "autowatch-run-10--etl", "proj-a")
+	if _, ok, err := tm.Find(ctx, "autowatch-run-1"); err != nil || ok {
+		t.Fatalf("Find by prefix = found %v, err %v; want not found", ok, err)
+	}
+	got, ok, err := tm.Find(ctx, "autowatch-run-10--etl")
+	if err != nil || !ok {
+		t.Fatalf("Find started run = found %v, err %v", ok, err)
+	}
+	if got != b10 {
+		t.Fatalf("Find binding = %+v, want %+v", got, b10)
+	}
+
+	if err := tm.Stop(ctx, b10); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, ok, err := tm.Find(ctx, "autowatch-run-10--etl"); err != nil || ok {
+		t.Fatalf("Find after Stop = found %v, err %v; want not found", ok, err)
+	}
+}
+
+func TestTmuxList(t *testing.T) {
+	requireTmux(t)
+	ctx := context.Background()
+	tm := &Tmux{}
+
+	if got, err := tm.List(ctx, "proj-a"); err != nil || len(got) != 0 {
+		t.Fatalf("List with no server = %+v, %v; want empty", got, err)
+	}
+
+	a2 := startNamed(t, tm, "autowatch-run-2--etl", "proj-a")
+	a1 := startNamed(t, tm, "autowatch-run-1--etl", "proj-a")
+	startNamed(t, tm, "autowatch-run-3--etl", "proj-b")
+	// A session nobody tagged (a person's own) belongs to no owner.
+	if out, err := exec.Command("tmux", "new-session", "-d", "-s", "someone-elses", "sleep 30").CombinedOutput(); err != nil {
+		t.Fatalf("create untagged session: %v: %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("tmux", "kill-session", "-t", "someone-elses").Run() })
+
+	got, err := tm.List(ctx, "proj-a")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(got) != 2 || got[0] != a1 || got[1] != a2 {
+		t.Fatalf("List(proj-a) = %+v, want [%+v %+v]", got, a1, a2)
+	}
+	if got, err := tm.List(ctx, ""); err != nil || len(got) != 0 {
+		t.Fatalf("List(\"\") = %+v, %v; want empty", got, err)
+	}
+	if got, err := tm.List(ctx, "proj"); err != nil || len(got) != 0 {
+		t.Fatalf("List(proj) = %+v, %v; want empty (owner matches exactly)", got, err)
+	}
+
+	if err := tm.Stop(ctx, a1); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	got, err = tm.List(ctx, "proj-a")
+	if err != nil {
+		t.Fatalf("List after Stop: %v", err)
+	}
+	if len(got) != 1 || got[0] != a2 {
+		t.Fatalf("List after Stop = %+v, want [%+v]", got, a2)
+	}
+}
+
+func TestTmuxIsNotAnAnnotator(t *testing.T) {
+	var b Backend = &Tmux{}
+	if _, ok := b.(Annotator); ok {
+		t.Fatal("tmux has no display surface and must not implement Annotator")
+	}
+}
+
+func TestDisplayStateValid(t *testing.T) {
+	for _, s := range []DisplayState{DisplayWorking, DisplayBlocked, DisplayDone, DisplayFailed} {
+		if !s.Valid() {
+			t.Errorf("%q should be valid", s)
+		}
+	}
+	if DisplayState("idle").Valid() || DisplayState("").Valid() {
+		t.Error("unknown display states should be invalid")
+	}
+}
+
 // --- fake tmux on PATH (no real tmux needed) ---
 
 // writeFakeTmux installs a fake `tmux` earlier on PATH. The script's behaviour
