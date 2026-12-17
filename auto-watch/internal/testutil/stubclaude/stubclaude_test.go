@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mistakenot/auto-shared/backend"
 	"github.com/mistakenot/auto-watch/internal/runner"
 	"github.com/mistakenot/auto-watch/internal/testutil/stubclaude"
 )
@@ -26,8 +27,9 @@ type launch struct {
 	cmd      *exec.Cmd
 }
 
-// startLaunch runs the daemon's real launch script (runner.WriteLaunchScript)
-// with the stub as `claude`, the way a Backend would, minus the session.
+// startLaunch runs the daemon's real launch script (backend.WriteLaunchScript
+// around runner.InnerCommand) with the stub as `claude`, the way a Backend
+// would, minus the session.
 func startLaunch(t *testing.T, mode string) *launch {
 	t.Helper()
 	binDir := t.TempDir()
@@ -46,11 +48,14 @@ func startLaunch(t *testing.T, mode string) *launch {
 		exitPath: filepath.Join(runDir, "exit-code"),
 		output:   filepath.Join(runDir, "output.log"),
 	}
-	script, err := runner.WriteLaunchScript(&runner.LaunchSpec{
+	command, err := runner.InnerCommand("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := backend.WriteLaunchScript(&backend.LaunchSpec{
 		RunDir:     runDir,
 		WorkDir:    workDir,
-		TaskType:   "claude",
-		PromptFile: filepath.Join(runDir, "prompt.txt"),
+		Command:    command,
 		OutputPath: l.output,
 		ExitPath:   l.exitPath,
 	})
