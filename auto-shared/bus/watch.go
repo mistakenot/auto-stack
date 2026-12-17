@@ -18,7 +18,8 @@ type WatchTaskData struct {
 	Message     string `json:"message,omitempty"`
 	ExitCode    *int   `json:"exit_code,omitempty"`
 	// Reason classifies a failed run on watch.task.failed
-	// (exit_nonzero | session_lost | timed_out | start_failed | exit_unrecorded).
+	// (exit_nonzero | session_lost | timed_out | start_failed | exit_unrecorded |
+	// backend_unavailable).
 	// It is omitempty, so watch.task.started / watch.task.completed payloads are
 	// unchanged.
 	Reason string `json:"reason,omitempty"`
