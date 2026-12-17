@@ -411,7 +411,12 @@ func (s *Service) Reap(ctx context.Context) error {
 		if run.DeadlineAt != nil {
 			deadline = *run.DeadlineAt
 		}
-		if now.After(deadline) {
+		// A run that already recorded its exit keeps that outcome even when it
+		// is first reaped after the deadline (the tick is 60s, and the daemon
+		// may have been down): the deadline bounds live or unknowable runs, it
+		// must not turn finished work into a timed_out failure and backoff.
+		recordedExit := statusErr == nil && st.State == backend.StatusExited
+		if now.After(deadline) && !recordedExit {
 			if err := s.reapPastDeadline(ctx, run, b, binding, st, statusErr, now); err != nil {
 				return err
 			}
@@ -1460,7 +1465,11 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 			},
 		})
 	}
-	if err := s.logEvent(ctx, &store.EventInput{
+	// The run is started and recorded from here on. A failure to log the
+	// task_started Event is an observability problem, not a start failure:
+	// returning it would make callers treat a live run as failed and record an
+	// owed fire, which then runs the same work a second time.
+	_ = s.logEvent(ctx, &store.EventInput{
 		Timestamp: s.Now(),
 		Level:     "info",
 		EventType: "task_started",
@@ -1475,9 +1484,7 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 			"resource_key":  run.ResourceKey,
 			"branch":        branch,
 		},
-	}); err != nil {
-		return err
-	}
+	})
 	run.SessionName = binding.Target
 	run.WorktreePath = worktreePath
 	run.Branch = branch

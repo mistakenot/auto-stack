@@ -375,3 +375,45 @@ func TestReapHealthyNoExitFileStaysRunning(t *testing.T) {
 		t.Fatalf("state = %q, want running (no exit file yet)", run.State)
 	}
 }
+
+// TestReapRecordedExitPastDeadlineKeepsItsOutcome: a run that finished before
+// its deadline but is first reaped after it (a 60s tick, or a daemon that was
+// down) keeps its recorded exit. It must not be failed timed_out, which would
+// discard the exit code and add failure backoff to successful work.
+func TestReapRecordedExitPastDeadlineKeepsItsOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		code      int
+		wantState model.RunState
+	}{
+		{"success", 0, model.RunCompleted},
+		{"nonzero", 3, model.RunFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newTestStore(t)
+			projectPath := t.TempDir()
+			clk := newClock()
+			fake := &backendtest.Fake{}
+			svc := daemon.New(db, backend.NewRegistry(fake), nil, clk.now, nil)
+
+			fake.SetExit(tc.code) // the fake records this exit at Start
+			runID := dispatchBash(t, svc, projectPath, clk, model.TaskDef{Type: "bash", Command: "true", Timeout: "30m"})
+
+			clk.advance(31 * time.Minute) // first reap happens after the deadline
+			if err := svc.Reap(context.Background()); err != nil {
+				t.Fatalf("Reap: %v", err)
+			}
+
+			run := getRun(t, db, runID)
+			if run.State != tc.wantState {
+				t.Fatalf("state = %q, want %q", run.State, tc.wantState)
+			}
+			if run.FailureReason == "timed_out" {
+				t.Fatalf("failure_reason = timed_out for a run that recorded exit %d", tc.code)
+			}
+			if run.ExitCode == nil || *run.ExitCode != tc.code {
+				t.Fatalf("exit_code = %v, want %d", run.ExitCode, tc.code)
+			}
+		})
+	}
+}
