@@ -1,5 +1,5 @@
 ---
-hash: "62212252"
+hash: "74a3a618"
 id: "50e72364"
 read_when: "planning autowatch CLI surface and task scheduling behavior"
 summary: "V1 requirements for autowatch — a cron-driven daemon that monitors repositories and launches bash or Claude Code tasks in response."
@@ -205,8 +205,10 @@ Flags:
 - `--id` (required) — task identifier, used to reference from triggers
 - `--bash <command>` — shell command to execute (mutually exclusive with `--claude`)
 - `--claude <prompt>` — Claude Code prompt (mutually exclusive with `--bash`)
+- `--timeout <duration>` — optional Go duration (e.g. `30m`, `2h`) bounding each run; must be greater than zero. Default 2h.
+- `--backend <name>` — optional execution Backend; must name a registered Backend. Default `tmux`.
 
-Exactly one of `--bash` or `--claude` must be provided. Overwrites if the task ID already exists.
+Exactly one of `--bash` or `--claude` must be provided. Overwrites if the task ID already exists: the TaskDef is replaced whole, so a `--timeout` or `--backend` that is not repeated goes back to its default. An invalid `--timeout` or `--backend` fails with an error naming the flag and writes nothing.
 
 ### `autowatch task run`
 
@@ -226,6 +228,8 @@ Lists all tasks defined in the project config.
 ```bash
 autowatch task list
 ```
+
+Each task shows its configured `backend` and `timeout`. In `--json` both keys are always present and an empty string means the default is in effect; in text mode they are the third and fourth tab-separated columns (`id`, `type`, `backend`, `timeout`, `preview`) and an unset value prints as `-`.
 
 ### `autowatch task remove`
 

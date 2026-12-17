@@ -38,9 +38,15 @@ func newTaskCreateCmd(application *app.App) *cobra.Command {
 	var id string
 	var bashCommand string
 	var claudePrompt string
+	var timeout string
+	var backendName string
 	cmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create or update a task definition",
+		Long: `Create or update a task definition (TaskDef) in the project config.
+
+An existing task with the same id is replaced whole: a --timeout or --backend
+that is not repeated is cleared back to its default.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			taskID := config.NormalizeID(id)
 			if taskID == "" {
@@ -61,6 +67,18 @@ func newTaskCreateCmd(application *app.App) *cobra.Command {
 				task.Type = "claude"
 				task.Prompt = strings.TrimSpace(claudePrompt)
 			}
+			task.Timeout = strings.TrimSpace(timeout)
+			task.Backend = strings.ToLower(strings.TrimSpace(backendName))
+			// Fail fast on the two optional flags with an error that names the
+			// flag, using the same validation the config fields get.
+			for _, vErr := range config.ValidateTaskEntry(taskID, task, application.Backends.Names()) {
+				switch vErr.Field {
+				case "timeout":
+					return &ExitError{Code: 1, Err: fmt.Errorf("invalid --timeout %q: %s", task.Timeout, vErr.Message)}
+				case "backend":
+					return &ExitError{Code: 1, Err: fmt.Errorf("invalid --backend %q: %s", task.Backend, vErr.Message)}
+				}
+			}
 			cfg.Tasks[taskID] = task
 			if err := saveValidatedProjectConfig(repoRoot, cfg, application.Backends.Names()); err != nil {
 				return err
@@ -72,6 +90,8 @@ func newTaskCreateCmd(application *app.App) *cobra.Command {
 	cmd.Flags().StringVar(&id, "id", "", "task id")
 	cmd.Flags().StringVar(&bashCommand, "bash", "", "bash command to run")
 	cmd.Flags().StringVar(&claudePrompt, "claude", "", "Claude prompt to run")
+	cmd.Flags().StringVar(&timeout, "timeout", "", "run timeout as a Go duration, e.g. 30m or 2h (default 2h)")
+	cmd.Flags().StringVar(&backendName, "backend", "", "execution backend to run on (default tmux)")
 	return cmd
 }
 
@@ -90,6 +110,10 @@ func newTaskListCmd(application *app.App) *cobra.Command {
 				Type    string `json:"type"`
 				Command string `json:"command,omitempty"`
 				Prompt  string `json:"prompt,omitempty"`
+				// Backend and Timeout are the configured values; an empty string
+				// means the default (the tmux Backend, a 2h timeout).
+				Backend string `json:"backend"`
+				Timeout string `json:"timeout"`
 				Preview string `json:"preview"`
 			}
 			rows := []taskRow{}
@@ -105,7 +129,7 @@ func newTaskListCmd(application *app.App) *cobra.Command {
 					errs = append(errs, validationErrs...)
 					continue
 				}
-				row := taskRow{ID: id, Type: task.Type}
+				row := taskRow{ID: id, Type: task.Type, Backend: strings.TrimSpace(task.Backend), Timeout: strings.TrimSpace(task.Timeout)}
 				if task.Type == "bash" {
 					row.Command = task.Command
 					row.Preview = textout.Preview(task.Command)
@@ -122,7 +146,7 @@ func newTaskListCmd(application *app.App) *cobra.Command {
 				}
 			} else {
 				for _, row := range rows {
-					fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\n", row.ID, row.Type, row.Preview)
+					fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\t%s\n", row.ID, row.Type, dashIfEmpty(row.Backend), dashIfEmpty(row.Timeout), row.Preview)
 				}
 				writeValidationErrors(cmd.ErrOrStderr(), errs)
 			}
@@ -134,6 +158,15 @@ func newTaskListCmd(application *app.App) *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON")
 	return cmd
+}
+
+// dashIfEmpty renders an unset optional TaskDef field (default in effect) as
+// "-" so the text columns of `task list` stay aligned.
+func dashIfEmpty(value string) string {
+	if value == "" {
+		return "-"
+	}
+	return value
 }
 
 func newTaskRunCmd(application *app.App) *cobra.Command {

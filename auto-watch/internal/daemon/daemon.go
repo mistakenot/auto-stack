@@ -52,6 +52,9 @@ const (
 	reasonSessionLost    = "session_lost"
 	reasonTimedOut       = "timed_out"
 	reasonStartFailed    = "start_failed"
+	// reasonCancelled marks a run an operator ended with `auto watch clean
+	// --force`, as opposed to one that failed on its own.
+	reasonCancelled = "cancelled"
 	// reasonBackendUnavailable is stamped by Reap on a run that reached its
 	// deadline while its Backend was not in the daemon's registry, so it could be
 	// neither observed nor stopped.
@@ -788,7 +791,7 @@ func (s *Service) Clean(ctx context.Context, force bool) error {
 				}
 			}
 			message := "killed by auto watch clean --force"
-			updated, err := s.Store.MarkRunTerminal(ctx, run.ID, model.RunFailed, nil, now, message)
+			updated, err := s.Store.MarkRunFailedWithReason(ctx, run.ID, nil, now, message, reasonCancelled)
 			if err != nil {
 				return err
 			}
@@ -804,7 +807,7 @@ func (s *Service) Clean(ctx context.Context, force bool) error {
 				TaskID:    run.TaskID,
 				RunID:     &run.ID,
 				Message:   message,
-				Metadata:  map[string]any{"resource_key": run.ResourceKey},
+				Metadata:  map[string]any{"resource_key": run.ResourceKey, "reason": reasonCancelled},
 			}); err != nil {
 				return err
 			}

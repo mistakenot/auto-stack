@@ -30,6 +30,9 @@ auto watch task create --id run-etl --bash "auto etl run"
 # Create a claude task (starts a Claude Code session in a worktree)
 auto watch task create --id regression-review --claude "/regression-review on commits from last 24 hours"
 
+# Bound a run and pick its execution backend (both optional)
+auto watch task create --id nightly-build --bash "make build" --timeout 30m --backend tmux
+
 # Create a cron trigger — fires daily at midnight
 auto watch trigger create --id daily --cron "0 0 * * *"
 
@@ -40,6 +43,11 @@ auto watch trigger create --id weekly --cron "0 9 * * 1" --only-if-branch-change
 auto watch trigger add-task --trigger daily --task run-etl
 auto watch trigger add-task --trigger daily --task regression-review
 ` + "```" + `
+
+Task options:
+- ` + "`" + `--timeout` + "`" + ` — a Go duration (e.g. ` + "`" + `30m` + "`" + `, ` + "`" + `2h` + "`" + `) bounding each run; a run past it is stopped and failed with reason ` + "`" + `timed_out` + "`" + `. Default 2h.
+- ` + "`" + `--backend` + "`" + ` — the execution backend the run starts on. Default (and the only one shipped) is ` + "`" + `tmux` + "`" + `.
+- ` + "`" + `task create` + "`" + ` replaces the whole task: re-creating it without a flag resets that option to its default.
 
 Cron expressions are 5-field (minute hour dom month dow), evaluated in the host's local timezone.
 
@@ -116,7 +124,8 @@ sudo "$(command -v auto)" watch daemon install --system
 ## Managing tasks and triggers
 
 ` + "```" + `bash
-# List tasks and triggers
+# List tasks and triggers. Each task carries "backend" and "timeout";
+# an empty string (text mode: "-") means the default is in effect.
 auto watch task list --json
 auto watch trigger list --json
 
@@ -145,6 +154,10 @@ auto watch health
 
 # Manual worktree cleanup
 auto watch clean
+
+# Also stop active runs: each is failed with failure_reason "cancelled"
+auto watch clean --force
+auto watch run list --reason cancelled
 ` + "```" + `
 
 ## Configuration files
@@ -167,7 +180,9 @@ auto watch clean
     },
     "review-docs": {
       "type": "claude",
-      "prompt": "/review new documentation for accuracy"
+      "prompt": "/review new documentation for accuracy",
+      "timeout": "30m",
+      "backend": "tmux"
     }
   },
   "triggers": {

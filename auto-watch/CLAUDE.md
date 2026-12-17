@@ -45,6 +45,8 @@ Exit semantics are identical across adapters because the wrapper, not the adapte
 - `backend` — the execution backend name. Empty means the default (`tmux`). A non-empty value must match a registered backend name, else config validation reports an `unknown_backend` error.
 - `timeout` — a Go duration string (e.g. `30m`, `2h`) bounding a run. Empty means the 2h default. Validated with `time.ParseDuration`; must be `> 0`. A past-deadline run is stopped and failed with reason `timed_out`.
 
+Both are set with `auto watch task create --timeout <duration> --backend <name>` (create replaces the TaskDef whole, so an omitted flag resets to the default) and shown by `auto watch task list` as `backend` / `timeout` (empty string in JSON, `-` in text, means the default).
+
 ## Cron Trigger evaluation
 
 A cron Trigger is evaluated level-based, not on the exact minute: it is due when the schedule's next due minute after `trigger_state.last_due_minute` is at or before the tick (`evaluateCron` in `internal/daemon/cron_catchup.go`). A tick that lands late — the daemon was down, restarting or busy — still fires it.
@@ -62,9 +64,11 @@ The `run` resource exposes stored runs. **JSON by default**, `--text` for a huma
 - `auto watch run list` — runs newest first; metadata rung (ids + the fields you scan first). Filters: `--state` (pending|running|completed|failed), `--task`, `--trigger`, `--project`, `--reason` (a failure reason, see below), and `--since` (duration like `30m`/`2h` or an ISO timestamp). `--state` and `--reason` validate against their closed vocabularies and fail fast listing the valid values.
 - `auto watch run get <id>` — one run, full fidelity: every stored field plus `binding{manager,target}`, `runtime_dir`, `output_path`, `exit_path`, `deadline_at`, and a byte-capped `output_tail`. A missing id prints `run <id> not found — list runs with: auto watch run list` and exits non-zero.
 
-**Failure reasons** (a failed run's `failure_reason`, the `--reason` filter values, and the `watch.task.failed` bus `reason`): `exit_nonzero`, `session_lost`, `timed_out`, `start_failed`, `exit_unrecorded`, `backend_unavailable`.
+**Failure reasons** (a failed run's `failure_reason`, the `--reason` filter values, and the `watch.task.failed` bus `reason`): `exit_nonzero`, `session_lost`, `timed_out`, `start_failed`, `exit_unrecorded`, `backend_unavailable`, `cancelled`.
 
 `backend_unavailable` marks a run that reached its deadline while its `backend` was not in the daemon's registry (an older binary after a rollback, a disabled adapter, a mistyped row). The daemon cannot observe or stop such a run: before the deadline Reap logs one `system_warning` per run naming the missing and the registered backends; at the deadline it fails the run **without** calling `Stop`, so a session may still be live under that manager. `task.cancel` and `clean --force` also fail such a run without `Stop` and log a `system_warning` saying so.
+
+`cancelled` marks a run ended by `auto watch clean --force`. That reason is stored and filterable but never goes on the bus, because `clean` runs outside the daemon.
 
 ## Health and the heartbeat
 
