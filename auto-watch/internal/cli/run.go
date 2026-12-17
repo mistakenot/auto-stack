@@ -35,6 +35,7 @@ var validFailureReasons = []string{
 	"session_lost",
 	"timed_out",
 	"start_failed",
+	"backend_unavailable",
 }
 
 // runTimeLayout is the UTC, second-precision timestamp format used throughout

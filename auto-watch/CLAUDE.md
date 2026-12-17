@@ -29,7 +29,7 @@ A run's execution is **pluggable**, not welded to tmux. The daemon drives every 
 
 ### The shared completion contract
 
-Exit semantics are identical across adapters because the wrapper, not the adapter, owns completion. `backend.WriteLaunchScript(*LaunchSpec)` writes a `launch.sh` into the run's `RunDir` that `cd`s into the work dir, tees combined stdout/stderr into the output file, runs the inner command, and writes the exit code **atomically** (temp file + rename) into `<RunDir>/exit-code` (`backend.ExitCodeFile`). `backend.ReadExit(runDir)` reads it back: a parseable integer is the code; a present-but-malformed file is "exited, code unknown" (never pins a run to running); a missing file means no exit recorded. `Status` checks this contract first and only asks the manager about session liveness when no exit was recorded.
+Exit semantics are identical across adapters because the wrapper, not the adapter, owns completion. `backend.WriteLaunchScript(*LaunchSpec)` writes a `launch.sh` into the run's `RunDir` that `cd`s into the work dir, tees combined stdout/stderr into the output file, runs the inner command, and writes the exit code **atomically** (temp file + rename) into `<RunDir>/exit-code` (`backend.ExitCodeFile`). `backend.ReadExit(runDir)` reads it back: a parseable integer is the code; a present-but-malformed file is "exited, code unknown" (never pins a run to running); a missing file means no exit recorded. `Status` checks this contract first and only asks the manager about session liveness when no exit was recorded. The tmux adapter also asks whether the session's pane is dead: remain-on-exit keeps a session after its wrapper dies, so a surviving session with a dead pane and no exit-code file is `StatusLost` (failed `session_lost` after the 2m lost grace), not running, and the adapter removes that dead session.
 
 ### Adding a backend adapter
 
@@ -54,7 +54,11 @@ The `run` resource exposes stored runs. **JSON by default**, `--text` for a huma
 - `auto watch run list` — runs newest first; metadata rung (ids + the fields you scan first). Filters: `--state` (pending|running|completed|failed), `--task`, `--trigger`, `--project`, `--reason` (a failure reason, see below), and `--since` (duration like `30m`/`2h` or an ISO timestamp). `--state` and `--reason` validate against their closed vocabularies and fail fast listing the valid values.
 - `auto watch run get <id>` — one run, full fidelity: every stored field plus `binding{manager,target}`, `runtime_dir`, `output_path`, `exit_path`, `deadline_at`, and a byte-capped `output_tail`. A missing id prints `run <id> not found — list runs with: auto watch run list` and exits non-zero.
 
-**Failure reasons** (a failed run's `failure_reason`, the `--reason` filter values, and the `watch.task.failed` bus `reason`): `exit_nonzero`, `session_lost`, `timed_out`, `start_failed`, `exit_unrecorded`. A run ended by `auto watch clean --force` is failed with `cancelled`; that reason is stored and filterable but never goes on the bus, because `clean` runs outside the daemon.
+**Failure reasons** (a failed run's `failure_reason`, the `--reason` filter values, and the `watch.task.failed` bus `reason`): `exit_nonzero`, `session_lost`, `timed_out`, `start_failed`, `exit_unrecorded`, `backend_unavailable`, `cancelled`.
+
+`backend_unavailable` marks a run that reached its deadline while its `backend` was not in the daemon's registry (an older binary after a rollback, a disabled adapter, a mistyped row). The daemon cannot observe or stop such a run: before the deadline Reap logs one `system_warning` per run naming the missing and the registered backends; at the deadline it fails the run **without** calling `Stop`, so a session may still be live under that manager. `task.cancel` and `clean --force` also fail such a run without `Stop` and log a `system_warning` saying so.
+
+`cancelled` marks a run ended by `auto watch clean --force`. That reason is stored and filterable but never goes on the bus, because `clean` runs outside the daemon.
 
 ## Health and the heartbeat
 
@@ -64,6 +68,7 @@ The daemon writes `~/.auto/watch/heartbeat.json` (`config.HeartbeatPath()`) at t
 
 - `stale_heartbeat` — the heartbeat file is missing/unreadable, or no successful tick has been recorded in over 3 minutes (carries the age and `last_error`).
 - `low_disk` — under 1 GiB free on the filesystem holding `~/.auto/watch` (a past crash-loop cause).
+- `backend_unavailable` — a running run whose backend is not registered in this build; it blocks its TaskDef until its deadline. The message carries the remediation.
 - `stop_unconfirmed` — a past-deadline run whose backend `Stop` could not be confirmed is kept running (so no overlapping run starts) and flagged until Stop succeeds or the backend reports it gone.
 
 ## Debugging a failed run

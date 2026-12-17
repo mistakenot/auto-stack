@@ -12,9 +12,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/mistakenot/auto-shared/backend"
 	"github.com/mistakenot/auto-shared/bus"
 	sharedconfig "github.com/mistakenot/auto-shared/config"
 	"github.com/mistakenot/auto-shared/transport"
@@ -365,7 +367,7 @@ func newStatusCmd(application *app.App) *cobra.Command {
 			if err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
-			healthStatus, issues, err := collectHealth(cmd.Context(), db, application.Now)
+			healthStatus, issues, err := collectHealthWithBackends(cmd.Context(), db, application.Now, application.Backends)
 			if err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
@@ -424,7 +426,7 @@ func newHealthCmd(application *app.App) *cobra.Command {
 				return &ExitError{Code: 1, Err: err}
 			}
 			defer func() { _ = db.Close() }()
-			status, issues, err := collectHealth(cmd.Context(), db, application.Now)
+			status, issues, err := collectHealthWithBackends(cmd.Context(), db, application.Now, application.Backends)
 			if err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
@@ -572,6 +574,43 @@ func collectHealth(ctx context.Context, db *store.Store, now func() time.Time) (
 
 	status := "ok"
 	if len(issues) > 0 {
+		status = "warn"
+	}
+	return status, issues, nil
+}
+
+// collectHealthWithBackends is collectHealth plus the one check that needs the
+// Backend registry: backend_unavailable, a running run whose Backend is not
+// registered. The daemon can neither observe nor stop such a run; it holds its
+// TaskDef until its deadline, when Reap fails it backend_unavailable.
+func collectHealthWithBackends(ctx context.Context, db *store.Store, now func() time.Time, backends *backend.Registry) (string, []model.HealthIssue, error) {
+	status, issues, err := collectHealth(ctx, db, now)
+	if err != nil {
+		return "", nil, err
+	}
+	running, err := db.ListRunsByStates(ctx, model.RunRunning)
+	if err != nil {
+		return "", nil, err
+	}
+	for i := range running {
+		run := &running[i]
+		if backends.Has(run.Backend) {
+			continue
+		}
+		deadline := "its deadline"
+		if run.DeadlineAt != nil {
+			deadline = run.DeadlineAt.UTC().Format(time.RFC3339)
+		}
+		issues = append(issues, model.HealthIssue{
+			Type:     "backend_unavailable",
+			Severity: "warn",
+			Message: fmt.Sprintf("run is on backend %q, which is not registered (registered: %s); it cannot be observed or stopped and blocks its TaskDef until %s. "+
+				"Fix: restart the daemon with a build that includes that backend, or wait for the deadline (the task.cancel RPC frees the TaskDef sooner) and close any session left under that manager by hand",
+				run.Backend, strings.Join(backends.Names(), ", "), deadline),
+			ProjectID: run.ProjectID,
+			TaskID:    run.TaskID,
+			RunID:     run.ID,
+		})
 		status = "warn"
 	}
 	return status, issues, nil

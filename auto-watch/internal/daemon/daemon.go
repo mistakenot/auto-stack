@@ -55,6 +55,10 @@ const (
 	// reasonCancelled marks a run an operator ended with `auto watch clean
 	// --force`, as opposed to one that failed on its own.
 	reasonCancelled = "cancelled"
+	// reasonBackendUnavailable is stamped by Reap on a run that reached its
+	// deadline while its Backend was not in the daemon's registry, so it could be
+	// neither observed nor stopped.
+	reasonBackendUnavailable = "backend_unavailable"
 )
 
 type Service struct {
@@ -202,10 +206,12 @@ func (s *Service) Cancel(ctx context.Context, runID int64) (model.RunState, erro
 		return run.State, nil
 
 	case model.RunRunning:
-		if run.BackendTarget != "" {
-			if b, ok := s.Backends.Get(run.Backend); ok {
-				_ = b.Stop(ctx, backend.Binding{Manager: run.Backend, Target: run.BackendTarget})
-			}
+		if b, ok := s.Backends.Get(run.Backend); !ok {
+			// Nothing can stop the run: cancel still fails it (the caller asked
+			// for the TaskDef to be freed) but says a session may be left behind.
+			_ = s.systemWarning(ctx, &run, fmt.Sprintf("run %d cancelled without stopping its session", run.ID), s.backendUnavailable(&run))
+		} else if run.BackendTarget != "" {
+			_ = b.Stop(ctx, backend.Binding{Manager: run.Backend, Target: run.BackendTarget})
 		}
 
 	case model.RunPending:
@@ -386,19 +392,55 @@ func (s *Service) Reap(ctx context.Context) error {
 	}
 	for i := range running {
 		run := &running[i]
-		// A run with no runtime dir never recorded a Backend target, so there is
-		// nothing for Status to inspect — leave it for the pending/abandoned paths.
-		if strings.TrimSpace(run.RuntimeDir) == "" {
-			continue
+		// The deadline applies to EVERY running run, including the two kinds Status
+		// cannot inspect (no runtime dir, or a Backend that is not registered):
+		// skipping those before the deadline check left them running forever,
+		// blocking their TaskDef. Legacy rows with a null deadline fall back to
+		// started_at + the 2h default.
+		deadline := run.StartedAt.Add(defaultRunTimeout)
+		if run.DeadlineAt != nil {
+			deadline = *run.DeadlineAt
 		}
+		pastDeadline := now.After(deadline)
+
 		b, ok := s.Backends.Get(run.Backend)
 		if !ok {
-			// No adapter registered for this run's backend. Leave the run running
-			// rather than inventing an outcome; a production registry always has
-			// the run's backend, so this only guards a mis-set row.
+			// No adapter registered for this run's Backend (an older binary after a
+			// rollback, a disabled adapter, a mistyped row). Its outcome cannot be
+			// observed and it cannot be stopped, so warn once and let the deadline
+			// end it.
+			if err := s.reapUnregisteredBackend(ctx, run, pastDeadline, now); err != nil {
+				return err
+			}
 			continue
 		}
 		binding := backend.Binding{Manager: run.Backend, Target: run.BackendTarget}
+		// A run with no runtime dir has no exit-code file for Status to read. Under
+		// the deadline it is left alone; past it, it is stopped and timed out like
+		// any other run whose Status is unknowable. Stop is only attempted when a
+		// target was recorded: an empty target is not a session to stop (tmux would
+		// resolve it to whichever session is current).
+		if strings.TrimSpace(run.RuntimeDir) == "" {
+			if !pastDeadline {
+				continue
+			}
+			var err error
+			if run.BackendTarget == "" {
+				err = s.finishRun(ctx, run, now, terminalUpdate{
+					state:        model.RunFailed,
+					reason:       reasonTimedOut,
+					journalMsg:   fmt.Sprintf("run %d timed out", run.ID),
+					errorMessage: "run exceeded its deadline with no runtime dir or backend target recorded",
+					meta:         map[string]any{"session_name": run.SessionName},
+				})
+			} else {
+				err = s.reapPastDeadline(ctx, run, b, binding, backend.Status{}, errors.New("run has no runtime dir"), now)
+			}
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		// Status owns the completion contract: it reads the exit-code file first
 		// and only then asks the manager about liveness. An interrupted/empty
 		// exit-code file reads back as StatusExited with a nil code (never an
@@ -408,18 +450,13 @@ func (s *Service) Reap(ctx context.Context) error {
 
 		// The deadline is checked BEFORE, and independently of, Status: a wedged
 		// backend that errors on Status must still be stopped at its deadline, so
-		// a hung run never overlaps a fresh one for 7 days. Legacy rows with a
-		// null deadline fall back to started_at + the 2h default.
-		deadline := run.StartedAt.Add(defaultRunTimeout)
-		if run.DeadlineAt != nil {
-			deadline = *run.DeadlineAt
-		}
+		// a hung run never overlaps a fresh one for 7 days.
 		// A run that already recorded its exit keeps that outcome even when it
 		// is first reaped after the deadline (the tick is 60s, and the daemon
 		// may have been down): the deadline bounds live or unknowable runs, it
 		// must not turn finished work into a timed_out failure and backoff.
 		recordedExit := statusErr == nil && st.State == backend.StatusExited
-		if now.After(deadline) && !recordedExit {
+		if pastDeadline && !recordedExit {
 			if err := s.reapPastDeadline(ctx, run, b, binding, st, statusErr, now); err != nil {
 				return err
 			}
@@ -688,6 +725,44 @@ func (s *Service) reapPastDeadline(ctx context.Context, run *model.RunRecord, b 
 	return nil
 }
 
+// backendUnavailable describes a run whose Backend is not in the registry,
+// naming the missing Backend and the registered ones.
+func (s *Service) backendUnavailable(run *model.RunRecord) error {
+	name := run.Backend
+	if name == "" {
+		name = backend.DefaultBackendName
+	}
+	return fmt.Errorf("backend %q is not registered in this daemon (registered: %s); a session may still be live under that manager",
+		name, strings.Join(s.Backends.Names(), ", "))
+}
+
+// reapUnregisteredBackend handles a running run whose Backend is not registered.
+// Under the deadline it logs one system_warning per run (deduplicated for the
+// daemon's lifetime, not every tick). Past the deadline it fails the run
+// backend_unavailable WITHOUT calling Stop — there is no adapter to call — so
+// the TaskDef can dispatch again; the message says a session may still be live.
+func (s *Service) reapUnregisteredBackend(ctx context.Context, run *model.RunRecord, pastDeadline bool, now time.Time) error {
+	cause := s.backendUnavailable(run)
+	if pastDeadline {
+		return s.finishRun(ctx, run, now, terminalUpdate{
+			state:        model.RunFailed,
+			reason:       reasonBackendUnavailable,
+			journalMsg:   fmt.Sprintf("run %d reached its deadline on an unavailable backend and was not stopped", run.ID),
+			errorMessage: "run reached its deadline and could not be observed or stopped: " + cause.Error(),
+			meta: map[string]any{
+				"session_name":        run.SessionName,
+				"backend":             run.Backend,
+				"backend_target":      run.BackendTarget,
+				"registered_backends": s.Backends.Names(),
+			},
+		})
+	}
+	if s.warningSeen(fmt.Sprintf("backend_unavailable:%d", run.ID)) {
+		return nil
+	}
+	return s.systemWarning(ctx, run, fmt.Sprintf("run %d cannot be observed until its deadline", run.ID), cause)
+}
+
 func (s *Service) Clean(ctx context.Context, force bool) error {
 	now := s.Now()
 	if force {
@@ -697,16 +772,22 @@ func (s *Service) Clean(ctx context.Context, force bool) error {
 		}
 		for i := range activeRuns {
 			run := &activeRuns[i]
-			if run.BackendTarget != "" {
-				if b, ok := s.Backends.Get(run.Backend); ok {
-					if err := b.Stop(ctx, backend.Binding{Manager: run.Backend, Target: run.BackendTarget}); err != nil {
-						// Contain a Stop failure: one wedged run must not abort the
-						// whole clean. Warn, leave it active (retried next clean), move on.
-						if logErr := s.systemWarning(ctx, run, fmt.Sprintf("run %d backend stop failed during clean --force", run.ID), err); logErr != nil {
-							return logErr
-						}
-						continue
+			if b, ok := s.Backends.Get(run.Backend); !ok {
+				// No adapter to stop a started run with: still fail it (that is what
+				// --force asks for) but say a session may be left behind.
+				if run.State == model.RunRunning {
+					if logErr := s.systemWarning(ctx, run, fmt.Sprintf("run %d cleaned without stopping its session", run.ID), s.backendUnavailable(run)); logErr != nil {
+						return logErr
 					}
+				}
+			} else if run.BackendTarget != "" {
+				if err := b.Stop(ctx, backend.Binding{Manager: run.Backend, Target: run.BackendTarget}); err != nil {
+					// Contain a Stop failure: one wedged run must not abort the
+					// whole clean. Warn, leave it active (retried next clean), move on.
+					if logErr := s.systemWarning(ctx, run, fmt.Sprintf("run %d backend stop failed during clean --force", run.ID), err); logErr != nil {
+						return logErr
+					}
+					continue
 				}
 			}
 			message := "killed by auto watch clean --force"
