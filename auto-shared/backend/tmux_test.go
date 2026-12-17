@@ -121,6 +121,61 @@ func TestTmuxStatusLostAfterKill(t *testing.T) {
 	}
 }
 
+// A wrapper killed before it writes the exit-code file leaves its session
+// behind (remain-on-exit) with a dead pane: that is lost, not running.
+func TestTmuxStatusLostWhenWrapperDiesAndSessionSurvives(t *testing.T) {
+	requireTmux(t)
+	tm := &Tmux{}
+	binding, runDir := startRun(t, tm, "sh -c 'sleep 0.3; kill -KILL $PPID'")
+	// Wait for the pane to die while the session survives, without calling
+	// Status: this is the state the adapter must not report as running.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		dead, err := tm.paneDead(context.Background(), binding.Target)
+		if err != nil {
+			t.Fatalf("paneDead: %v", err)
+		}
+		if dead {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the wrapper's pane never died")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if exists, err := tm.hasSession(context.Background(), binding.Target); err != nil || !exists {
+		t.Fatalf("session exists = %v (%v); want it kept by remain-on-exit", exists, err)
+	}
+
+	st, err := tm.Status(context.Background(), binding, runDir)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.State != StatusLost {
+		t.Fatalf("state = %d, want lost", st.State)
+	}
+	// The dead session is removed, and the run stays lost afterwards.
+	if exists, err := tm.hasSession(context.Background(), binding.Target); err != nil || exists {
+		t.Fatalf("session exists = %v (%v); want the dead session removed", exists, err)
+	}
+	waitStatus(t, tm, binding, runDir, StatusLost)
+}
+
+// A healthy run past the same point is still running: its pane is alive.
+func TestTmuxStatusRunningWhileWrapperLives(t *testing.T) {
+	requireTmux(t)
+	tm := &Tmux{}
+	binding, runDir := startRun(t, tm, "sleep 30")
+	time.Sleep(time.Second)
+	st, err := tm.Status(context.Background(), binding, runDir)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.State != StatusRunning {
+		t.Fatalf("state = %d, want running", st.State)
+	}
+}
+
 func TestTmuxStatusLostNoServer(t *testing.T) {
 	requireTmux(t)
 	tm := &Tmux{}

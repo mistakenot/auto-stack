@@ -32,7 +32,7 @@ A run's execution is **pluggable**, not welded to tmux. The daemon drives every 
 
 ### The shared completion contract
 
-Exit semantics are identical across adapters because the wrapper, not the adapter, owns completion. `backend.WriteLaunchScript(*LaunchSpec)` writes a `launch.sh` into the run's `RunDir` that `cd`s into the work dir, tees combined stdout/stderr into the output file, runs the inner command, and writes the exit code **atomically** (temp file + rename) into `<RunDir>/exit-code` (`backend.ExitCodeFile`). `backend.ReadExit(runDir)` reads it back: a parseable integer is the code; a present-but-malformed file is "exited, code unknown" (never pins a run to running); a missing file means no exit recorded. `Status` checks this contract first and only asks the manager about session liveness when no exit was recorded.
+Exit semantics are identical across adapters because the wrapper, not the adapter, owns completion. `backend.WriteLaunchScript(*LaunchSpec)` writes a `launch.sh` into the run's `RunDir` that `cd`s into the work dir, tees combined stdout/stderr into the output file, runs the inner command, and writes the exit code **atomically** (temp file + rename) into `<RunDir>/exit-code` (`backend.ExitCodeFile`). `backend.ReadExit(runDir)` reads it back: a parseable integer is the code; a present-but-malformed file is "exited, code unknown" (never pins a run to running); a missing file means no exit recorded. `Status` checks this contract first and only asks the manager about session liveness when no exit was recorded. The tmux adapter also asks whether the session's pane is dead: remain-on-exit keeps a session after its wrapper dies, so a surviving session with a dead pane and no exit-code file is `StatusLost` (failed `session_lost` after the 2m lost grace), not running, and the adapter removes that dead session.
 
 ### Adding a backend adapter
 
@@ -48,6 +48,8 @@ Exit semantics are identical across adapters because the wrapper, not the adapte
 - `backend` — the execution backend name. Empty means the Host default: the global watch setting `default_backend` if set, else `tmux`. A non-empty value must match a registered backend name, else config validation reports an `unknown_backend` error.
 - `timeout` — a Go duration string (e.g. `30m`, `2h`) bounding a run. Empty means the 2h default. Validated with `time.ParseDuration`; must be `> 0`. A past-deadline run is stopped and failed with reason `timed_out`.
 
+Both are set with `auto watch task create --timeout <duration> --backend <name>` (create replaces the TaskDef whole, so an omitted flag resets to the default) and shown by `auto watch task list` as `backend` / `timeout` (empty string in JSON, `-` in text, means the default).
+
 ### Host default: `default_backend`
 
 `~/.auto/watch/settings.json` (`config.SettingsPath()`, optional) holds Host-level watch settings. Its one field today:
@@ -62,6 +64,16 @@ A TaskDef with no `backend` field runs on this Backend; a TaskDef's own `backend
 
 For a claude run the daemon assigns the Session id itself (a random UUID) before `Start`, launches the agent with `claude --session-id <uuid>`, and stores the id in the `agent_session_id` column on the run (store schema v4), so a run row links to its Session on any Backend. It is shown as `agent_session_id` in `run list`, `run get` and the RPC run payload; bash runs and runs from before v4 have none (`null` in the CLI JSON).
 
+## Cron Trigger evaluation
+
+A cron Trigger is evaluated level-based, not on the exact minute: it is due when the schedule's next due minute after `trigger_state.last_due_minute` is at or before the tick (`evaluateCron` in `internal/daemon/cron_catchup.go`). A tick that lands late — the daemon was down, restarting or busy — still fires it.
+
+- **Catch up once.** However many due minutes were missed, one fire is dispatched, `last_due_minute` moves to the latest due minute at or before the tick, and a `trigger_catch_up` event records `first_missed_due`, `latest_due`, `skipped` and `stale`.
+- **24h lookback.** When the oldest missed due minute is more than 24h old the event is a `warn` with `stale: true`, and `skipped` is a lower bound (only the last 24h are counted).
+- **First evaluation fires nothing for the past.** A Trigger with no stored state fires only if the tick is itself a due minute; otherwise the tick minute is stored as the starting cursor.
+- `onlyIfBranchHasChanged` is checked at the catch-up tick against `last_branch_sha`; an unchanged branch advances the cursor and fires nothing.
+- An edited `when` is read against the old cursor, so the first tick after an edit can fire once as a catch-up.
+
 ## Inspecting runs
 
 The `run` resource exposes stored runs. **JSON by default**, `--text` for a human-readable table/record.
@@ -69,7 +81,11 @@ The `run` resource exposes stored runs. **JSON by default**, `--text` for a huma
 - `auto watch run list` — runs newest first; metadata rung (ids + the fields you scan first). Filters: `--state` (pending|running|completed|failed), `--task`, `--trigger`, `--project`, `--reason` (a failure reason, see below), and `--since` (duration like `30m`/`2h` or an ISO timestamp). `--state` and `--reason` validate against their closed vocabularies and fail fast listing the valid values.
 - `auto watch run get <id>` — one run, full fidelity: every stored field plus `binding{manager,target}`, `agent_session_id`, `runtime_dir`, `output_path`, `exit_path`, `deadline_at`, and a byte-capped `output_tail`. A missing id prints `run <id> not found — list runs with: auto watch run list` and exits non-zero.
 
-**Failure reasons** (a failed run's `failure_reason`, the `--reason` filter values, and the `watch.task.failed` bus `reason`): `exit_nonzero`, `session_lost`, `timed_out`, `start_failed`, `exit_unrecorded`.
+**Failure reasons** (a failed run's `failure_reason`, the `--reason` filter values, and the `watch.task.failed` bus `reason`): `exit_nonzero`, `session_lost`, `timed_out`, `start_failed`, `exit_unrecorded`, `backend_unavailable`, `cancelled`.
+
+`backend_unavailable` marks a run that reached its deadline while its `backend` was not in the daemon's registry (an older binary after a rollback, a disabled adapter, a mistyped row). The daemon cannot observe or stop such a run: before the deadline Reap logs one `system_warning` per run naming the missing and the registered backends; at the deadline it fails the run **without** calling `Stop`, so a session may still be live under that manager. `task.cancel` and `clean --force` also fail such a run without `Stop` and log a `system_warning` saying so.
+
+`cancelled` marks a run ended by `auto watch clean --force`. That reason is stored and filterable but never goes on the bus, because `clean` runs outside the daemon.
 
 ## Health and the heartbeat
 
@@ -79,6 +95,7 @@ The daemon writes `~/.auto/watch/heartbeat.json` (`config.HeartbeatPath()`) at t
 
 - `stale_heartbeat` — the heartbeat file is missing/unreadable, or no successful tick has been recorded in over 3 minutes (carries the age and `last_error`).
 - `low_disk` — under 1 GiB free on the filesystem holding `~/.auto/watch` (a past crash-loop cause).
+- `backend_unavailable` — a running run whose backend is not registered in this build; it blocks its TaskDef until its deadline. The message carries the remediation.
 - `stop_unconfirmed` — a past-deadline run whose backend `Stop` could not be confirmed is kept running (so no overlapping run starts) and flagged until Stop succeeds or the backend reports it gone.
 
 ## Debugging a failed run

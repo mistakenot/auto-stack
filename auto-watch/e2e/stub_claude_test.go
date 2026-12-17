@@ -311,18 +311,29 @@ func TestStubClaudeHangIsReapedAtDeadline(t *testing.T) {
 }
 
 // A run whose wrapper dies before writing its exit-code file keeps its session
-// (remain-on-exit), so it still counts as running; the deadline is what ends
-// it.
-func TestStubClaudeDieSilentlyIsReapedAtDeadline(t *testing.T) {
+// (remain-on-exit) with a dead pane. It is failed as session_lost once the
+// lost grace has passed, long before its deadline, and its session is removed.
+func TestStubClaudeDieSilentlyIsFailedAfterLostGrace(t *testing.T) {
 	r := newStubRun(t, stubclaude.ModeDieSilently)
 	r.startRun()
 	time.Sleep(2 * time.Second) // the stub kills its wrapper after 1s
+	if out, err := exec.Command("tmux", "list-sessions").CombinedOutput(); err != nil {
+		t.Fatalf("the dead wrapper's session did not survive, so this is not the dead-pane case: %v: %s", err, out)
+	}
 	r.tick(r.start.Add(time.Minute))
 	if event, ok := r.terminal(); ok {
-		t.Fatalf("run ended under its deadline: %+v", event)
+		t.Fatalf("run ended inside the lost grace: %+v", event)
 	}
-	event := r.tickPastDeadline()
-	if event.EventType != "task_failed" || event.Metadata["reason"] != "timed_out" || exitCode(event) != nil {
-		t.Fatalf("want task_failed, reason timed_out, no exit code; got %+v", event)
+	// Past the 2m lost grace, far under the 2h default deadline.
+	r.tick(r.start.Add(3 * time.Minute))
+	event, ok := r.terminal()
+	if !ok {
+		t.Fatalf("the run is still running after the lost grace; events: %+v", r.events())
+	}
+	if event.EventType != "task_failed" || event.Metadata["reason"] != "session_lost" || exitCode(event) != nil {
+		t.Fatalf("want task_failed, reason session_lost, no exit code; got %+v", event)
+	}
+	if out, err := exec.Command("tmux", "list-sessions").CombinedOutput(); err == nil && strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("the dead session was left behind:\n%s", out)
 	}
 }

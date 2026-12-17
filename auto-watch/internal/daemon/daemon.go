@@ -52,6 +52,13 @@ const (
 	reasonSessionLost    = "session_lost"
 	reasonTimedOut       = "timed_out"
 	reasonStartFailed    = "start_failed"
+	// reasonCancelled marks a run an operator ended with `auto watch clean
+	// --force`, as opposed to one that failed on its own.
+	reasonCancelled = "cancelled"
+	// reasonBackendUnavailable is stamped by Reap on a run that reached its
+	// deadline while its Backend was not in the daemon's registry, so it could be
+	// neither observed nor stopped.
+	reasonBackendUnavailable = "backend_unavailable"
 )
 
 type Service struct {
@@ -233,10 +240,12 @@ func (s *Service) Cancel(ctx context.Context, runID int64) (model.RunState, erro
 		return run.State, nil
 
 	case model.RunRunning:
-		if run.BackendTarget != "" {
-			if b, ok := s.Backends.Get(run.Backend); ok {
-				_ = b.Stop(ctx, backend.Binding{Manager: run.Backend, Target: run.BackendTarget})
-			}
+		if b, ok := s.Backends.Get(run.Backend); !ok {
+			// Nothing can stop the run: cancel still fails it (the caller asked
+			// for the TaskDef to be freed) but says a session may be left behind.
+			_ = s.systemWarning(ctx, &run, fmt.Sprintf("run %d cancelled without stopping its session", run.ID), s.backendUnavailable(&run))
+		} else if run.BackendTarget != "" {
+			_ = b.Stop(ctx, backend.Binding{Manager: run.Backend, Target: run.BackendTarget})
 		}
 
 	case model.RunPending:
@@ -417,19 +426,55 @@ func (s *Service) Reap(ctx context.Context) error {
 	}
 	for i := range running {
 		run := &running[i]
-		// A run with no runtime dir never recorded a Backend target, so there is
-		// nothing for Status to inspect — leave it for the pending/abandoned paths.
-		if strings.TrimSpace(run.RuntimeDir) == "" {
-			continue
+		// The deadline applies to EVERY running run, including the two kinds Status
+		// cannot inspect (no runtime dir, or a Backend that is not registered):
+		// skipping those before the deadline check left them running forever,
+		// blocking their TaskDef. Legacy rows with a null deadline fall back to
+		// started_at + the 2h default.
+		deadline := run.StartedAt.Add(defaultRunTimeout)
+		if run.DeadlineAt != nil {
+			deadline = *run.DeadlineAt
 		}
+		pastDeadline := now.After(deadline)
+
 		b, ok := s.Backends.Get(run.Backend)
 		if !ok {
-			// No adapter registered for this run's backend. Leave the run running
-			// rather than inventing an outcome; a production registry always has
-			// the run's backend, so this only guards a mis-set row.
+			// No adapter registered for this run's Backend (an older binary after a
+			// rollback, a disabled adapter, a mistyped row). Its outcome cannot be
+			// observed and it cannot be stopped, so warn once and let the deadline
+			// end it.
+			if err := s.reapUnregisteredBackend(ctx, run, pastDeadline, now); err != nil {
+				return err
+			}
 			continue
 		}
 		binding := backend.Binding{Manager: run.Backend, Target: run.BackendTarget}
+		// A run with no runtime dir has no exit-code file for Status to read. Under
+		// the deadline it is left alone; past it, it is stopped and timed out like
+		// any other run whose Status is unknowable. Stop is only attempted when a
+		// target was recorded: an empty target is not a session to stop (tmux would
+		// resolve it to whichever session is current).
+		if strings.TrimSpace(run.RuntimeDir) == "" {
+			if !pastDeadline {
+				continue
+			}
+			var err error
+			if run.BackendTarget == "" {
+				err = s.finishRun(ctx, run, now, terminalUpdate{
+					state:        model.RunFailed,
+					reason:       reasonTimedOut,
+					journalMsg:   fmt.Sprintf("run %d timed out", run.ID),
+					errorMessage: "run exceeded its deadline with no runtime dir or backend target recorded",
+					meta:         map[string]any{"session_name": run.SessionName},
+				})
+			} else {
+				err = s.reapPastDeadline(ctx, run, b, binding, backend.Status{}, errors.New("run has no runtime dir"), now)
+			}
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		// Status owns the completion contract: it reads the exit-code file first
 		// and only then asks the manager about liveness. An interrupted/empty
 		// exit-code file reads back as StatusExited with a nil code (never an
@@ -439,18 +484,13 @@ func (s *Service) Reap(ctx context.Context) error {
 
 		// The deadline is checked BEFORE, and independently of, Status: a wedged
 		// backend that errors on Status must still be stopped at its deadline, so
-		// a hung run never overlaps a fresh one for 7 days. Legacy rows with a
-		// null deadline fall back to started_at + the 2h default.
-		deadline := run.StartedAt.Add(defaultRunTimeout)
-		if run.DeadlineAt != nil {
-			deadline = *run.DeadlineAt
-		}
+		// a hung run never overlaps a fresh one for 7 days.
 		// A run that already recorded its exit keeps that outcome even when it
 		// is first reaped after the deadline (the tick is 60s, and the daemon
 		// may have been down): the deadline bounds live or unknowable runs, it
 		// must not turn finished work into a timed_out failure and backoff.
 		recordedExit := statusErr == nil && st.State == backend.StatusExited
-		if now.After(deadline) && !recordedExit {
+		if pastDeadline && !recordedExit {
 			if err := s.reapPastDeadline(ctx, run, b, binding, st, statusErr, now); err != nil {
 				return err
 			}
@@ -724,6 +764,44 @@ func (s *Service) reapPastDeadline(ctx context.Context, run *model.RunRecord, b 
 	return nil
 }
 
+// backendUnavailable describes a run whose Backend is not in the registry,
+// naming the missing Backend and the registered ones.
+func (s *Service) backendUnavailable(run *model.RunRecord) error {
+	name := run.Backend
+	if name == "" {
+		name = backend.DefaultBackendName
+	}
+	return fmt.Errorf("backend %q is not registered in this daemon (registered: %s); a session may still be live under that manager",
+		name, strings.Join(s.Backends.Names(), ", "))
+}
+
+// reapUnregisteredBackend handles a running run whose Backend is not registered.
+// Under the deadline it logs one system_warning per run (deduplicated for the
+// daemon's lifetime, not every tick). Past the deadline it fails the run
+// backend_unavailable WITHOUT calling Stop — there is no adapter to call — so
+// the TaskDef can dispatch again; the message says a session may still be live.
+func (s *Service) reapUnregisteredBackend(ctx context.Context, run *model.RunRecord, pastDeadline bool, now time.Time) error {
+	cause := s.backendUnavailable(run)
+	if pastDeadline {
+		return s.finishRun(ctx, run, now, terminalUpdate{
+			state:        model.RunFailed,
+			reason:       reasonBackendUnavailable,
+			journalMsg:   fmt.Sprintf("run %d reached its deadline on an unavailable backend and was not stopped", run.ID),
+			errorMessage: "run reached its deadline and could not be observed or stopped: " + cause.Error(),
+			meta: map[string]any{
+				"session_name":        run.SessionName,
+				"backend":             run.Backend,
+				"backend_target":      run.BackendTarget,
+				"registered_backends": s.Backends.Names(),
+			},
+		})
+	}
+	if s.warningSeen(fmt.Sprintf("backend_unavailable:%d", run.ID)) {
+		return nil
+	}
+	return s.systemWarning(ctx, run, fmt.Sprintf("run %d cannot be observed until its deadline", run.ID), cause)
+}
+
 func (s *Service) Clean(ctx context.Context, force bool) error {
 	now := s.Now()
 	if force {
@@ -733,20 +811,26 @@ func (s *Service) Clean(ctx context.Context, force bool) error {
 		}
 		for i := range activeRuns {
 			run := &activeRuns[i]
-			if run.BackendTarget != "" {
-				if b, ok := s.Backends.Get(run.Backend); ok {
-					if err := b.Stop(ctx, backend.Binding{Manager: run.Backend, Target: run.BackendTarget}); err != nil {
-						// Contain a Stop failure: one wedged run must not abort the
-						// whole clean. Warn, leave it active (retried next clean), move on.
-						if logErr := s.systemWarning(ctx, run, fmt.Sprintf("run %d backend stop failed during clean --force", run.ID), err); logErr != nil {
-							return logErr
-						}
-						continue
+			if b, ok := s.Backends.Get(run.Backend); !ok {
+				// No adapter to stop a started run with: still fail it (that is what
+				// --force asks for) but say a session may be left behind.
+				if run.State == model.RunRunning {
+					if logErr := s.systemWarning(ctx, run, fmt.Sprintf("run %d cleaned without stopping its session", run.ID), s.backendUnavailable(run)); logErr != nil {
+						return logErr
 					}
+				}
+			} else if run.BackendTarget != "" {
+				if err := b.Stop(ctx, backend.Binding{Manager: run.Backend, Target: run.BackendTarget}); err != nil {
+					// Contain a Stop failure: one wedged run must not abort the
+					// whole clean. Warn, leave it active (retried next clean), move on.
+					if logErr := s.systemWarning(ctx, run, fmt.Sprintf("run %d backend stop failed during clean --force", run.ID), err); logErr != nil {
+						return logErr
+					}
+					continue
 				}
 			}
 			message := "killed by auto watch clean --force"
-			updated, err := s.Store.MarkRunTerminal(ctx, run.ID, model.RunFailed, nil, now, message)
+			updated, err := s.Store.MarkRunFailedWithReason(ctx, run.ID, nil, now, message, reasonCancelled)
 			if err != nil {
 				return err
 			}
@@ -762,7 +846,7 @@ func (s *Service) Clean(ctx context.Context, force bool) error {
 				TaskID:    run.TaskID,
 				RunID:     &run.ID,
 				Message:   message,
-				Metadata:  map[string]any{"resource_key": run.ResourceKey},
+				Metadata:  map[string]any{"resource_key": run.ResourceKey, "reason": reasonCancelled},
 			}); err != nil {
 				return err
 			}
@@ -985,20 +1069,36 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 	if err != nil {
 		return err
 	}
-	if !state.LastDueMinute.IsZero() && state.LastDueMinute.Equal(tickMinute) {
-		// Already processed this minute — no event (Phase 3 noise reduction).
-		return nil
-	}
 	schedule, err := config.ParseCron(trigger.When)
 	if err != nil {
 		return err
 	}
-	prev := tickMinuteLocal.Add(-1 * time.Minute)
-	due := schedule.Next(prev).Equal(tickMinuteLocal)
-	if !due {
-		// Not due this minute — no event (Phase 3 noise reduction).
+	// Level-based: the Trigger is due when its next due minute after the stored
+	// last_due_minute is at or before this tick, so a tick that lands late (a
+	// slow dispatch, a restart, a suspended Host) still fires it, once.
+	var lastDueLocal time.Time
+	if !state.LastDueMinute.IsZero() {
+		lastDueLocal = state.LastDueMinute.In(time.Local)
+	}
+	eval := evaluateCron(schedule, lastDueLocal, tickMinuteLocal)
+	if eval.Baseline {
+		// First evaluation, not on a due minute: record where evaluation began so
+		// later ticks can catch up, and fire nothing for the past.
+		return s.Store.UpsertTriggerState(ctx, &model.TriggerStateRecord{
+			ProjectID:     projectID,
+			TriggerID:     triggerID,
+			LastDueMinute: tickMinute,
+			LastBranchSHA: state.LastBranchSHA,
+			UpdatedAt:     now,
+		})
+	}
+	if !eval.Due {
+		// Not due — no event (Phase 3 noise reduction).
 		return nil
 	}
+	// The cursor to store as last_due_minute: the latest due minute at or before
+	// this tick.
+	dueCursor := eval.Cursor.UTC()
 
 	currentSHA := ""
 	if trigger.OnlyIfBranchChanged != "" {
@@ -1009,7 +1109,7 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 			// Triggers: record a system_warning naming the branch and the git
 			// error, and skip this Trigger this tick. Only a store failure from
 			// logging it propagates.
-			return s.logEvent(ctx, &store.EventInput{
+			if logErr := s.logEvent(ctx, &store.EventInput{
 				Timestamp: now,
 				Level:     "warn",
 				EventType: "system_warning",
@@ -1017,13 +1117,24 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 				TriggerID: triggerID,
 				Message:   fmt.Sprintf("trigger %s: resolving branch %q failed; not firing", triggerID, trigger.OnlyIfBranchChanged),
 				Metadata:  map[string]any{"error": err.Error(), "branch": trigger.OnlyIfBranchChanged},
+			}); logErr != nil {
+				return logErr
+			}
+			// Advance the due cursor (keeping last_branch_sha) so the Trigger is
+			// retried at its next due minute, as before, not on every tick.
+			return s.Store.UpsertTriggerState(ctx, &model.TriggerStateRecord{
+				ProjectID:     projectID,
+				TriggerID:     triggerID,
+				LastDueMinute: dueCursor,
+				LastBranchSHA: state.LastBranchSHA,
+				UpdatedAt:     now,
 			})
 		}
 		if state.LastBranchSHA != "" && state.LastBranchSHA == currentSHA {
 			if err := s.Store.UpsertTriggerState(ctx, &model.TriggerStateRecord{
 				ProjectID:     projectID,
 				TriggerID:     triggerID,
-				LastDueMinute: tickMinute,
+				LastDueMinute: dueCursor,
 				LastBranchSHA: currentSHA,
 				UpdatedAt:     now,
 			}); err != nil {
@@ -1040,6 +1151,12 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 	// off, or whose Start fails. A plain cron advances no such cursor, so its skip
 	// semantics are unchanged (no owed fire; a Start failure still returns).
 	branchFilter := trigger.OnlyIfBranchChanged != ""
+
+	if eval.CatchUp {
+		if err := s.logCronCatchUp(ctx, now, projectID, triggerID, trigger.When, &eval); err != nil {
+			return err
+		}
+	}
 
 	taskIDs := append([]string(nil), trigger.Tasks...)
 	sort.Strings(taskIDs)
@@ -1099,7 +1216,16 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 				}
 				continue
 			}
-			return err
+			// The due minute is consumed even though this dispatch failed: store
+			// the cursor so the next tick does not fire the Trigger's other
+			// TaskDefs a second time as a catch-up.
+			return errors.Join(err, s.Store.UpsertTriggerState(ctx, &model.TriggerStateRecord{
+				ProjectID:     projectID,
+				TriggerID:     triggerID,
+				LastDueMinute: dueCursor,
+				LastBranchSHA: currentSHA,
+				UpdatedAt:     now,
+			}))
 		}
 	}
 
@@ -1108,9 +1234,35 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 	return s.Store.UpsertTriggerState(ctx, &model.TriggerStateRecord{
 		ProjectID:     projectID,
 		TriggerID:     triggerID,
-		LastDueMinute: tickMinute,
+		LastDueMinute: dueCursor,
 		LastBranchSHA: currentSHA,
 		UpdatedAt:     now,
+	})
+}
+
+// logCronCatchUp records that a cron Trigger is firing late, and how many due
+// minutes it collapses into this one fire.
+func (s *Service) logCronCatchUp(ctx context.Context, now time.Time, projectID, triggerID, when string, eval *cronEvaluation) error {
+	level := "info"
+	message := fmt.Sprintf("trigger %s: catching up a missed due minute; firing once, skipping %d more", triggerID, eval.Skipped)
+	if eval.Stale {
+		level = "warn"
+		message = fmt.Sprintf("trigger %s: stale catch-up, due more than %s ago; firing once, skipping at least %d more", triggerID, cronCatchUpLookback, eval.Skipped)
+	}
+	return s.logEvent(ctx, &store.EventInput{
+		Timestamp: now,
+		Level:     level,
+		EventType: "trigger_catch_up",
+		ProjectID: projectID,
+		TriggerID: triggerID,
+		Message:   message,
+		Metadata: map[string]any{
+			"cron":             when,
+			"first_missed_due": eval.FirstMissed.UTC().Format(time.RFC3339),
+			"latest_due":       eval.Cursor.UTC().Format(time.RFC3339),
+			"skipped":          eval.Skipped,
+			"stale":            eval.Stale,
+		},
 	})
 }
 

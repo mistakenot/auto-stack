@@ -29,11 +29,13 @@ var validRunStates = []string{
 }
 
 var validFailureReasons = []string{
+	"cancelled",
 	"exit_nonzero",
 	"exit_unrecorded",
 	"session_lost",
 	"timed_out",
 	"start_failed",
+	"backend_unavailable",
 }
 
 // runTimeLayout is the UTC, second-precision timestamp format used throughout

@@ -249,3 +249,51 @@ func TestCollectHealthStopUnconfirmed(t *testing.T) {
 		t.Fatalf("stop_unconfirmed should name run %d, got %d", id, issue.RunID)
 	}
 }
+
+// TestCollectHealthBackendUnavailable: a running run whose Backend is not in the
+// registry is reported as backend_unavailable with remediation; a run on a
+// registered Backend is not.
+func TestCollectHealthBackendUnavailable(t *testing.T) {
+	db, now := healthEnv(t)
+	ok := now
+	writeHeartbeat(t, &ok, "")
+	old := diskFreeBytes
+	diskFreeBytes = func(string) (int64, error) { return 100 << 30, nil }
+	t.Cleanup(func() { diskFreeBytes = old })
+
+	ctx := context.Background()
+	fake := &backendtest.Fake{}
+	ids := map[string]int64{}
+	for _, name := range []string{"nope", fake.Name()} {
+		id, err := db.ReserveRun(ctx, &store.ReserveRunInput{
+			ProjectID: "demo", ProjectPath: "/repo", TriggerID: "cron", TriggerType: "cron",
+			TaskID: "t-" + name, TaskType: "bash", ResourceKey: "rk-" + name, StartedAt: now,
+		})
+		if err != nil {
+			t.Fatalf("reserve: %v", err)
+		}
+		if err := db.UpdateRunStarted(ctx, id, &store.RunStartUpdate{
+			SessionName: "s-" + name, Backend: name, BackendTarget: "s-" + name, DeadlineAt: now.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		ids[name] = id
+	}
+
+	status, issues, err := collectHealthWithBackends(ctx, db, func() time.Time { return now }, backend.NewRegistry(fake))
+	if err != nil {
+		t.Fatalf("collectHealthWithBackends: %v", err)
+	}
+	if status != "warn" || len(issues) != 1 {
+		t.Fatalf("expected warn with exactly one issue, got status=%s issues=%+v", status, issues)
+	}
+	issue := hasIssue(issues, "backend_unavailable")
+	if issue == nil || issue.RunID != ids["nope"] {
+		t.Fatalf("expected backend_unavailable for run %d, got %+v", ids["nope"], issues)
+	}
+	for _, want := range []string{`"nope"`, fake.Name(), "Fix:"} {
+		if !strings.Contains(issue.Message, want) {
+			t.Fatalf("backend_unavailable message must contain %q, got: %s", want, issue.Message)
+		}
+	}
+}
