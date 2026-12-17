@@ -29,6 +29,7 @@ var validRunStates = []string{
 }
 
 var validFailureReasons = []string{
+	"cancelled",
 	"exit_nonzero",
 	"exit_unrecorded",
 	"session_lost",
