@@ -153,9 +153,10 @@ auto watch status
 auto watch health
 
 # A TaskDef that keeps failing backs off (1, 2, 4 ... 64 minutes) and is
-# quarantined after 8 consecutive failures: no Trigger dispatches it until a
-# run succeeds, its command or prompt changes, or you lift it. health and
-# task list show which are quarantined.
+# quarantined after 8 failed runs of its own (start failures and lost sessions
+# only back it off): no Trigger dispatches it until a run succeeds, its
+# command or prompt changes, or you lift it. health and task list show which
+# are quarantined.
 auto watch task list
 auto watch task unquarantine my-project run-etl
 

@@ -1,5 +1,5 @@
 ---
-hash: "a5221e93"
+hash: "996af712"
 id: "7b8cda70"
 read_when: "implementing or consuming bus events, adding a new event type, understanding the wire format or delivery guarantees"
 summary: "The auto-bus standard: CloudEvents-shaped envelope, JSON-RPC 2.0 framing, HTTP and WebSocket transport bindings, at-most-once delivery contract, dotted event-type registry, and watch.task.* paper mapping."
@@ -405,7 +405,7 @@ The auto-watch daemon is the named second adopter of the bus standard. The `watc
 | `watch.task.started` | `task_started` | Live | A watched task has begun execution |
 | `watch.task.completed` | `task_completed` | Live | A watched task completed successfully |
 | `watch.task.failed` | `task_failed` | Live | A watched task failed (exit code != 0, timeout, worker not started) |
-| `watch.task.quarantined` | `task_quarantined` | Live | A TaskDef reached its consecutive-failure limit and is no longer dispatched by Triggers. Emitted once, with the `WatchTaskData` of the run that tipped it; `message` names the remediation |
+| `watch.task.quarantined` | `task_quarantined` | Live | A TaskDef reached its limit of failed runs of its own (exit non-zero, no exit code, timed out) and is no longer dispatched by Triggers. Emitted once, with the `WatchTaskData` of the run that tipped it; `message` names the remediation |
 | `watch.task.reserved` | `task_reserved` | Paper | A run slot has been reserved for a task |
 | `watch.task.skipped` | `task_skipped_dedup` | Paper | A task was skipped due to deduplication |
 | `watch.trigger.evaluated` | `trigger_evaluated` | Paper | A trigger was evaluated (fired or not) |

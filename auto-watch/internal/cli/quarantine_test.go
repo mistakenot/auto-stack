@@ -42,7 +42,7 @@ func failRuns(t *testing.T, projectID, taskID string, n, quarantineAfter int, la
 		}
 		if _, err := db.MarkRunTerminalWithStreak(ctx, &store.RunTerminalInput{
 			RunID: id, State: model.RunFailed, CompletedAt: at, ErrorMessage: "boom",
-			FailureReason: "exit_nonzero", QuarantineAfter: quarantineAfter,
+			FailureReason: "exit_nonzero", TaskFailure: true, QuarantineAfter: quarantineAfter,
 		}); err != nil {
 			t.Fatalf("mark run failed: %v", err)
 		}

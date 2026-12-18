@@ -552,7 +552,8 @@ func (s *Service) Reap(ctx context.Context) error {
 			continue
 		}
 		// Abandoned pending runs are failures too: markTerminal extended the
-		// backoff streak in the same transaction.
+		// backoff streak in the same transaction. With no reason they are not
+		// failures of the task itself, so they never count toward quarantine.
 		logErr := s.logEvent(ctx, &store.EventInput{
 			Timestamp: now,
 			Level:     "error",

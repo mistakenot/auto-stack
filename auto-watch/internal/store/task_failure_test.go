@@ -41,7 +41,7 @@ func finish(t *testing.T, db *store.Store, runID int64, state model.RunState, at
 	t.Helper()
 	res, err := db.MarkRunTerminalWithStreak(context.Background(), &store.RunTerminalInput{
 		RunID: runID, State: state, CompletedAt: at, ErrorMessage: "boom",
-		FailureReason: "exit_nonzero", QuarantineAfter: quarantineAfter,
+		FailureReason: "exit_nonzero", TaskFailure: true, QuarantineAfter: quarantineAfter,
 	})
 	if err != nil {
 		t.Fatalf("mark run terminal: %v", err)
@@ -142,8 +142,11 @@ func TestMarkRunTerminalWithStreakCountsAndQuarantines(t *testing.T) {
 	if res := finish(t, db, reserveRun(t, db, "k", at), model.RunCompleted, at, 3); !res.Updated || res.Streak.ConsecutiveFailures != 0 {
 		t.Fatalf("completed result = %+v, want updated with a zero streak", res)
 	}
-	if _, found, err := db.GetTaskFailureState(ctx, "demo", "flaky"); err != nil || found {
-		t.Fatalf("streak still stored after a completed run (found=%v err=%v)", found, err)
+	if st, _, err := db.GetTaskFailureState(ctx, "demo", "flaky"); err != nil || st.ConsecutiveFailures != 0 || st.TaskFailures != 0 || st.Quarantined() || !st.LastFailureAt.IsZero() {
+		t.Fatalf("streak after a completed run = %+v (%v), want reset", st, err)
+	}
+	if states, err := db.ListTaskFailureStates(ctx, ""); err != nil || len(states) != 0 {
+		t.Fatalf("a cleared streak is still listed: %+v (%v)", states, err)
 	}
 }
 
@@ -202,15 +205,92 @@ func TestClearTaskFailureState(t *testing.T) {
 	ctx := context.Background()
 	at := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 
-	if _, found, err := db.ClearTaskFailureState(ctx, "demo", "flaky"); err != nil || found {
+	if _, found, err := db.ClearTaskFailureState(ctx, "demo", "flaky", at); err != nil || found {
 		t.Fatalf("clearing nothing: found=%v err=%v", found, err)
 	}
 	finish(t, db, reserveRun(t, db, "k", at), model.RunFailed, at, 1)
-	previous, found, err := db.ClearTaskFailureState(ctx, "demo", "flaky")
+	previous, found, err := db.ClearTaskFailureState(ctx, "demo", "flaky", at)
 	if err != nil || !found || previous.ConsecutiveFailures != 1 || !previous.Quarantined() {
 		t.Fatalf("clear = %+v found=%v err=%v, want the quarantined streak returned", previous, found, err)
 	}
-	if _, found, _ := db.GetTaskFailureState(ctx, "demo", "flaky"); found {
-		t.Fatal("streak still stored after clear")
+	if st, _, _ := db.GetTaskFailureState(ctx, "demo", "flaky"); st.ConsecutiveFailures != 0 || st.TaskFailures != 0 || st.Quarantined() {
+		t.Fatalf("streak after clear = %+v, want reset", st)
+	}
+}
+
+// failInfra marks a run failed for a reason that is not the task's own.
+func failInfra(t *testing.T, db *store.Store, runID int64, at time.Time, quarantineAfter int) store.RunTerminalResult {
+	t.Helper()
+	res, err := db.MarkRunTerminalWithStreak(context.Background(), &store.RunTerminalInput{
+		RunID: runID, State: model.RunFailed, CompletedAt: at, ErrorMessage: "tmux down",
+		FailureReason: "start_failed", QuarantineAfter: quarantineAfter,
+	})
+	if err != nil {
+		t.Fatalf("mark run terminal: %v", err)
+	}
+	return res
+}
+
+// A failure that is not the task's own extends the streak (backoff) but never
+// counts toward the quarantine threshold, however many there are; only task
+// failures reach it.
+func TestInfrastructureFailureNeverQuarantines(t *testing.T) {
+	db := openMigrated(t, filepath.Join(t.TempDir(), "logs.sqlite"))
+	base := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	at := func(i int) time.Time { return base.Add(time.Duration(i) * time.Minute) }
+
+	for i := 1; i <= 10; i++ {
+		res := failInfra(t, db, reserveRun(t, db, "k", at(i)), at(i), 2)
+		if res.Quarantined || res.Streak.Quarantined() || res.Streak.ConsecutiveFailures != i || res.Streak.TaskFailures != 0 {
+			t.Fatalf("infrastructure failure %d: %+v, want streak %d, 0 task failures, not quarantined", i, res, i)
+		}
+	}
+	// One task failure: 11 in a row, but only 1 counts toward the threshold of 2.
+	if res := finish(t, db, reserveRun(t, db, "k", at(11)), model.RunFailed, at(11), 2); res.Quarantined || res.Streak.TaskFailures != 1 {
+		t.Fatalf("first task failure: %+v, want 1 task failure, not quarantined", res)
+	}
+	// An infrastructure failure at the threshold boundary does not tip it.
+	if res := failInfra(t, db, reserveRun(t, db, "k", at(12)), at(12), 1); res.Quarantined || res.Streak.Quarantined() {
+		t.Fatalf("infrastructure failure with the threshold already met: %+v, want not quarantined", res)
+	}
+	if res := finish(t, db, reserveRun(t, db, "k", at(13)), model.RunFailed, at(13), 2); !res.Quarantined || res.Streak.TaskFailures != 2 || res.Streak.ConsecutiveFailures != 13 {
+		t.Fatalf("second task failure: %+v, want quarantined with 2 task failures of 13", res)
+	}
+}
+
+// A success keeps the row's config_hash, so a run of the same TaskDef that
+// fails afterwards (it was in flight when the other succeeded) extends a
+// stamped row, and a changed definition still lifts the quarantine it earns.
+// The same holds after ClearTaskFailureState.
+func TestConfigHashSurvivesClear(t *testing.T) {
+	db := openMigrated(t, filepath.Join(t.TempDir(), "logs.sqlite"))
+	ctx := context.Background()
+	at := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+
+	for _, clear := range []struct {
+		name string
+		do   func()
+	}{
+		{"a completed run", func() { finish(t, db, reserveRun(t, db, "ok", at), model.RunCompleted, at, 1) }},
+		{"ClearTaskFailureState", func() {
+			if _, _, err := db.ClearTaskFailureState(ctx, "demo", "flaky", at); err != nil {
+				t.Fatalf("clear: %v", err)
+			}
+		}},
+	} {
+		if _, _, err := db.StampTaskConfigHash(ctx, "demo", "flaky", "hash-a", at); err != nil {
+			t.Fatalf("stamp: %v", err)
+		}
+		inFlight := reserveRun(t, db, "slow", at)
+		clear.do()
+		if res := finish(t, db, inFlight, model.RunFailed, at, 1); !res.Quarantined || res.Streak.ConfigHash != "hash-a" {
+			t.Fatalf("failure after %s: %+v, want quarantined on a row still stamped hash-a", clear.name, res)
+		}
+		if _, cleared, err := db.StampTaskConfigHash(ctx, "demo", "flaky", "hash-b", at); err != nil || !cleared {
+			t.Fatalf("definition change after %s: cleared=%v err=%v, want the quarantine lifted", clear.name, cleared, err)
+		}
+		if st, _, _ := db.GetTaskFailureState(ctx, "demo", "flaky"); st.Quarantined() {
+			t.Fatalf("still quarantined after the definition changed (%s): %+v", clear.name, st)
+		}
 	}
 }

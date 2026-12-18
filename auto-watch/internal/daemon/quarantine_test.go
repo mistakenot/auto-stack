@@ -3,6 +3,7 @@ package daemon_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -92,7 +93,7 @@ func TestQuarantineAfterConsecutiveFailures(t *testing.T) {
 		t.Fatalf("dispatch minutes:\n got %v\nwant %v", dispatched, want)
 	}
 	st, _ := failureState(t, db)
-	if st.ConsecutiveFailures != 8 || !st.QuarantinedAt.Equal(quarantineBase.Add(127*time.Minute)) {
+	if st.ConsecutiveFailures != 8 || st.TaskFailures != 8 || !st.QuarantinedAt.Equal(quarantineBase.Add(127*time.Minute)) {
 		t.Fatalf("stored streak = %+v, want 8 failures quarantined at minute 127", st)
 	}
 
@@ -136,7 +137,7 @@ func TestQuarantineAfterConsecutiveFailures(t *testing.T) {
 
 	// Unquarantine (what `auto watch task unquarantine` does) restores dispatch
 	// on the next tick, with no daemon restart.
-	if _, found, err := db.ClearTaskFailureState(ctx, "demo", "failing"); err != nil || !found {
+	if _, found, err := db.ClearTaskFailureState(ctx, "demo", "failing", clock); err != nil || !found {
 		t.Fatalf("ClearTaskFailureState: found=%v err=%v", found, err)
 	}
 	if !minuteStep(t, db, restarted, &clock, 400) {
@@ -209,7 +210,7 @@ func TestManualRunOfQuarantinedTask(t *testing.T) {
 	if run := manualRun(t, db, service, clock); run.State != model.RunCompleted {
 		t.Fatalf("manual run state = %s, want completed", run.State)
 	}
-	if st, found := failureState(t, db); found {
+	if st, _ := failureState(t, db); st.ConsecutiveFailures != 0 || st.TaskFailures != 0 || st.Quarantined() {
 		t.Fatalf("streak after a successful manual run = %+v, want cleared", st)
 	}
 	if !minuteStep(t, db, service, &clock, 301) {
@@ -264,5 +265,95 @@ func TestTaskDefChangeClearsQuarantine(t *testing.T) {
 	// The new definition failed once: a fresh streak, not the old one.
 	if st, _ := failureState(t, db); st.ConsecutiveFailures != 1 || st.Quarantined() {
 		t.Fatalf("streak after the change = %+v, want a fresh streak of 1", st)
+	}
+}
+
+// TestInfrastructureFailuresBackOffButNeverQuarantine: eight consecutive
+// start_failed failures (the Backend cannot start anything) follow the same
+// backoff schedule as any failure but never quarantine the TaskDef, because
+// the task itself never failed. Once Start works again the TaskDef dispatches
+// with no operator action, and its success clears the streak.
+func TestInfrastructureFailuresBackOffButNeverQuarantine(t *testing.T) {
+	db := setupBackoffProject(t)
+	ctx := context.Background()
+	fake := backendtest.New(0)
+	fake.SetStartErr(errors.New("tmux server is down"))
+	var clock time.Time
+	service := daemon.New(db, backend.NewRegistry(fake), nil, func() time.Time { return clock }, nil)
+
+	var dispatched []int
+	for m := range 191 {
+		if minuteStep(t, db, service, &clock, m) {
+			dispatched = append(dispatched, m)
+		}
+	}
+	if want := []int{0, 1, 3, 7, 15, 31, 63, 127}; !reflect.DeepEqual(dispatched, want) {
+		t.Fatalf("dispatch minutes while Start fails:\n got %v\nwant %v", dispatched, want)
+	}
+	runs, err := db.ListRunsByStates(ctx, model.RunFailed)
+	if err != nil || len(runs) != 8 {
+		t.Fatalf("failed runs = %d (%v), want 8", len(runs), err)
+	}
+	for i := range runs {
+		if runs[i].FailureReason != "start_failed" {
+			t.Fatalf("run %d failure_reason = %q, want start_failed", runs[i].ID, runs[i].FailureReason)
+		}
+	}
+	st, _ := failureState(t, db)
+	if st.ConsecutiveFailures != 8 || st.TaskFailures != 0 || st.Quarantined() {
+		t.Fatalf("streak after 8 start failures = %+v, want 8 failures backing off, 0 task failures, not quarantined", st)
+	}
+	if got := eventTypeCount(t, db, "task_quarantined"); got != 0 {
+		t.Fatalf("task_quarantined events = %d, want 0", got)
+	}
+
+	// The outage ends. The TaskDef is still inside the 64-minute window that
+	// followed the 8th failure, then dispatches by itself and succeeds.
+	fake.SetStartErr(nil)
+	if minuteStep(t, db, service, &clock, 190) {
+		t.Fatal("dispatched inside the backoff window")
+	}
+	if !minuteStep(t, db, service, &clock, 191) {
+		t.Fatal("no dispatch once the backoff window ended and Start works again")
+	}
+	if st, _ := failureState(t, db); st.ConsecutiveFailures != 0 || st.TaskFailures != 0 || st.Quarantined() {
+		t.Fatalf("streak after the recovered run = %+v, want cleared", st)
+	}
+	if !minuteStep(t, db, service, &clock, 192) {
+		t.Fatal("no dispatch on the tick after a successful run")
+	}
+}
+
+// TestInfrastructureFailuresDoNotCountTowardQuarantine: start failures mixed
+// into a run of real failures extend backoff but not the quarantine count, so
+// the threshold is reached only by failures of the task itself.
+func TestInfrastructureFailuresDoNotCountTowardQuarantine(t *testing.T) {
+	db := setupBackoffProject(t)
+	fake := backendtest.New(1)
+	var clock time.Time
+	service := daemon.New(db, backend.NewRegistry(fake), nil, func() time.Time { return clock }, nil)
+	service.SetQuarantineAfter(3)
+
+	// Failures at minutes 0, 1, 3, 7, 15: exit_nonzero, then two start_failed,
+	// then two more exit_nonzero.
+	startFails := map[int]bool{1: true, 3: true}
+	for _, m := range []int{0, 1, 3, 7} {
+		if startFails[m] {
+			fake.SetStartErr(errors.New("tmux server is down"))
+		} else {
+			fake.SetStartErr(nil)
+		}
+		if !minuteStep(t, db, service, &clock, m) {
+			t.Fatalf("expected a dispatch at minute %d", m)
+		}
+	}
+	if st, _ := failureState(t, db); st.ConsecutiveFailures != 4 || st.TaskFailures != 2 || st.Quarantined() {
+		t.Fatalf("streak after 4 failures (2 of the task) = %+v, want not quarantined", st)
+	}
+	if !minuteStep(t, db, service, &clock, 15) {
+		t.Fatal("expected a dispatch at minute 15")
+	}
+	if st, _ := failureState(t, db); st.ConsecutiveFailures != 5 || st.TaskFailures != 3 || !st.Quarantined() {
+		t.Fatalf("streak after the 3rd task failure = %+v, want quarantined", st)
 	}
 }

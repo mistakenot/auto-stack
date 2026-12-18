@@ -21,6 +21,7 @@ import (
 // it. The zero value is a healthy TaskDef.
 type taskFailureView struct {
 	ConsecutiveFailures int    `json:"consecutive_failures"`
+	TaskFailures        int    `json:"task_failures"`
 	Quarantined         bool   `json:"quarantined"`
 	LastFailureAt       string `json:"last_failure_at,omitempty"`
 	QuarantinedAt       string `json:"quarantined_at,omitempty"`
@@ -43,7 +44,7 @@ func (v taskFailureView) statusText() string {
 }
 
 func newTaskFailureView(st *store.TaskFailureState) taskFailureView {
-	view := taskFailureView{ConsecutiveFailures: st.ConsecutiveFailures, Quarantined: st.Quarantined()}
+	view := taskFailureView{ConsecutiveFailures: st.ConsecutiveFailures, TaskFailures: st.TaskFailures, Quarantined: st.Quarantined()}
 	if !st.LastFailureAt.IsZero() {
 		view.LastFailureAt = st.LastFailureAt.UTC().Format(time.RFC3339)
 	}
@@ -99,8 +100,8 @@ func quarantineIssues(ctx context.Context, db *store.Store) ([]model.HealthIssue
 		issues = append(issues, model.HealthIssue{
 			Type:     "task_quarantined",
 			Severity: "warn",
-			Message: fmt.Sprintf("quarantined since %s after %d consecutive failures; no Trigger dispatches it. Inspect with: auto watch run list --state failed --task %s --project %s; then fix the TaskDef (an edited command or prompt lifts the quarantine) or run: %s",
-				st.QuarantinedAt.UTC().Format(time.RFC3339), st.ConsecutiveFailures, st.TaskID, st.ProjectID, daemon.UnquarantineCommand(st.ProjectID, st.TaskID)),
+			Message: fmt.Sprintf("quarantined since %s after %d failed runs of its own; no Trigger dispatches it. Inspect with: auto watch run list --state failed --task %s --project %s; then fix the TaskDef (an edited command or prompt lifts the quarantine) or run: %s",
+				st.QuarantinedAt.UTC().Format(time.RFC3339), st.TaskFailures, st.TaskID, st.ProjectID, daemon.UnquarantineCommand(st.ProjectID, st.TaskID)),
 			ProjectID: st.ProjectID,
 			TaskID:    st.TaskID,
 			Count:     st.ConsecutiveFailures,
@@ -149,7 +150,7 @@ backing off, or has no failures at all, succeeds and reports what it found.`,
 			}
 			defer func() { _ = db.Close() }()
 
-			previous, found, err := db.ClearTaskFailureState(cmd.Context(), projectID, taskID)
+			previous, found, err := db.ClearTaskFailureState(cmd.Context(), projectID, taskID, nowUTC(application.Now))
 			if err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
