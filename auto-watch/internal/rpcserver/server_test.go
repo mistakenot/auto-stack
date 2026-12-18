@@ -626,9 +626,21 @@ func TestSaturatedSubscriberDropped(t *testing.T) {
 		if time.Since(floodStart) > 8*time.Second {
 			break
 		}
+		// Pace the flood to the healthy client: wait until it has consumed
+		// every event so far. An unpaced flood can outrun the healthy client
+		// too, and then the hub (correctly) drops IT as the slow subscriber,
+		// which this test would misread as the saturated one being dropped.
+		for healthyCount.Load() < int64(i+1) && hub.SinkCount() == 2 && time.Since(floodStart) <= 8*time.Second {
+			time.Sleep(50 * time.Microsecond)
+		}
 	}
 	if !dropped {
 		t.Fatalf("saturated sink not dropped after flood, SinkCount = %d", hub.SinkCount())
+	}
+	// The sink that was dropped must be the saturated one: the healthy client
+	// had consumed everything broadcast before the drop.
+	if got := healthyCount.Load(); got == 0 {
+		t.Fatal("healthy client received nothing during the flood")
 	}
 
 	// The healthy client is still alive and receives a fresh paced batch in full.
