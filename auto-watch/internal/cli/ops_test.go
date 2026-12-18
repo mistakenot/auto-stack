@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -398,5 +399,95 @@ func TestStartUnbindableRPCAddr(t *testing.T) {
 	combined := errOut.String() + err.Error()
 	if !strings.Contains(combined, "bind RPC listener") {
 		t.Fatalf("expected bind error, got err=%v stderr=%s", err, errOut.String())
+	}
+}
+
+// TestDoctorReportsUnknownDefaultBackendLikeStart: with default_backend set to
+// an unregistered name, `auto watch doctor` fails its watch_settings check
+// naming the registered Backends and exits non-zero, and `auto watch start`
+// fails with the same message and remediation.
+func TestDoctorReportsUnknownDefaultBackendLikeStart(t *testing.T) {
+	_, home, stderr, startErr := startOnceWithDefaultBackend(t, "zellij")
+	if startErr == nil {
+		t.Fatalf("start must fail on an unknown default_backend\nstderr: %s", stderr)
+	}
+
+	// A hook address nothing listens on, so the check never meets a real daemon.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	fake := backendtest.New(0)
+	fake.NameVal = "fake"
+	var out, errOut bytes.Buffer
+	application := app.New(&out, &errOut)
+	application.CWD = t.TempDir()
+	application.Backends = backend.NewRegistry(&backend.Tmux{}, fake)
+	rootCmd := cli.NewRootCmd(application)
+	rootCmd.SetArgs([]string{"doctor", "--json", "--hook-addr", hookAddr})
+	doctorErr := rootCmd.ExecuteContext(context.Background())
+	var exitErr *cli.ExitError
+	if !errors.As(doctorErr, &exitErr) || exitErr.Code == 0 {
+		t.Fatalf("doctor must exit non-zero, got err=%v\nstdout: %s", doctorErr, out.String())
+	}
+
+	var report struct {
+		Status string              `json:"status"`
+		Checks []model.DoctorCheck `json:"checks"`
+		Stats  map[string]any      `json:"stats"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("doctor --json stdout is not JSON: %v\n%s", err, out.String())
+	}
+	if report.Status != "fail" || report.Stats == nil {
+		t.Fatalf("want status fail with a stats object, got status=%q stats=%v", report.Status, report.Stats)
+	}
+	var settings *model.DoctorCheck
+	for i := range report.Checks {
+		if report.Checks[i].Name == "watch_settings" {
+			settings = &report.Checks[i]
+		}
+	}
+	if settings == nil || settings.Status != "fail" {
+		t.Fatalf("want a failing watch_settings check, got %+v", report.Checks)
+	}
+	if !strings.Contains(settings.Message, "registered backends: fake, tmux") {
+		t.Errorf("check must name the registered Backends, got: %s", settings.Message)
+	}
+	if !strings.Contains(settings.Message, "unknown_backend ($.default_backend): ") {
+		t.Errorf("error path must read $.default_backend, got: %s", settings.Message)
+	}
+	if !strings.Contains(settings.Remediation, filepath.Join(home, ".auto", "watch", "settings.json")) {
+		t.Errorf("remediation must name the file to fix, got: %s", settings.Remediation)
+	}
+	if want := settings.Message + "\n" + settings.Remediation; startErr.Error() != want {
+		t.Errorf("start and doctor disagree:\nstart:  %s\ndoctor: %s", startErr.Error(), want)
+	}
+}
+
+// TestStartOnceWritesHeartbeat: a once-tick records the heartbeat like every
+// loop tick, so `auto watch health` does not call it stale afterwards.
+func TestStartOnceWritesHeartbeat(t *testing.T) {
+	_, home, stderr, err := startOnceWithDefaultBackend(t, "fake")
+	if err != nil {
+		t.Fatalf("start --once: %v\nstderr: %s", err, stderr)
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".auto", "watch", "heartbeat.json"))
+	if err != nil {
+		t.Fatalf("start --once left no heartbeat: %v", err)
+	}
+	var hb struct {
+		PID          int        `json:"pid"`
+		LastOKTickAt *time.Time `json:"last_ok_tick_at"`
+		LastError    string     `json:"last_error"`
+	}
+	if err := json.Unmarshal(data, &hb); err != nil {
+		t.Fatalf("parse heartbeat: %v\n%s", err, data)
+	}
+	if hb.LastOKTickAt == nil || time.Since(*hb.LastOKTickAt) > time.Minute || hb.LastError != "" || hb.PID != os.Getpid() {
+		t.Fatalf("want a fresh successful heartbeat from this process, got: %s", data)
 	}
 }
