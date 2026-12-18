@@ -440,6 +440,39 @@ func TestReconcileLeavesAnotherDaemonsSessionsAlone(t *testing.T) {
 	}
 }
 
+// TestStartNeverRunsOverAnotherDaemonsSession: a second daemon whose new run
+// gets the same name as a live session of the first (run ids collide across
+// stores) fails that start without calling Start or Stop, so the first's
+// session is never replaced or cleared.
+func TestStartNeverRunsOverAnotherDaemonsSession(t *testing.T) {
+	ctx := context.Background()
+	clk := newClock()
+	fake := &backendtest.Fake{}
+	registry := backend.NewRegistry(fake)
+	task := model.TaskDef{Type: "bash", Command: "sleep 300"}
+
+	first := newTestStore(t)
+	second := openCrashStore(t)
+	firstRun := dispatchBash(t, daemon.New(first, registry, nil, clk.now, nil), t.TempDir(), clk, task)
+
+	secondRun, err := daemon.New(second, registry, nil, clk.now, nil).Dispatch(ctx, bashReserveInput(t.TempDir(), clk.now()), task)
+	if err == nil || !strings.Contains(err.Error(), "not started by this watch instance") {
+		t.Fatalf("second Dispatch error = %v, want a refusal naming the foreign session", err)
+	}
+	if secondRun != firstRun {
+		t.Fatalf("test needs colliding run ids, got %d and %d", firstRun, secondRun)
+	}
+	if fake.StartCount() != 1 || fake.StopCount() != 0 {
+		t.Fatalf("starts=%d stops=%d, want the first daemon's single Start and no Stop", fake.StartCount(), fake.StopCount())
+	}
+	if held, _ := fake.List(ctx, ownerOf(t, first, "demo")); len(held) != 1 {
+		t.Fatalf("first daemon's session after the second's refused start = %v", held)
+	}
+	if got := getRun(t, second, secondRun).State; got != model.RunFailed {
+		t.Fatalf("second daemon's run = %s, want failed", got)
+	}
+}
+
 // TestReconcileOrphansRetriesAfterListFailure: a Backend that cannot be listed
 // leaves the reconcile incomplete, so the next tick tries again; the warning
 // for the same failure is logged once, not on every tick.

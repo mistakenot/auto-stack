@@ -1882,7 +1882,15 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	// run's own earlier start (run ids are never reused), so a repeated start
 	// adopts it rather than launching the work a second time. A lookup error is
 	// not fatal: Start gives its own verdict.
-	binding, adopted, _ := findOwnSession(ctx, b, sessionName, owner)
+	binding, adopted, lookErr := findOwnSession(ctx, b, sessionName, owner)
+	if lookErr == nil && !adopted {
+		// Run names are not instance-scoped, so another daemon's run (a second
+		// store sharing this manager) can hold this name. Never Start over it:
+		// an adapter may clear a same-named session when its Start fails.
+		if _, taken, _ := b.Find(ctx, sessionName); taken {
+			return s.failRun(ctx, &run, "", fmt.Errorf("a session named %s already exists on backend %s and was not started by this watch instance; stop the other daemon sharing this %s server, or point it at its own", sessionName, b.Name(), b.Name()))
+		}
+	}
 	var startErr error
 	if !adopted {
 		switch task.Type {
