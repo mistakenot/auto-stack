@@ -1,5 +1,5 @@
 ---
-hash: "a2ed9ca3"
+hash: "29714e9a"
 id: "1467e318"
 read_when: "naming a domain concept in code, docs, or commits, or unsure which canonical term to use for a concept"
 summary: "The canonical domain vocabulary for auto-stack — one word per concept (Session, Message, Host, Project, Outline, Segment, Rule, Playbook, Event, TaskDef, Trigger, Run, Backend, Skill, Context Pack, Mail, Address, Subscription, Delivery, Binding, Handle, Lock, Group, Worker, Plan, Child Plan, Goal, Acceptance Criterion, Decision, Alternative, Rail, Defect, Stage, File Change, Journey, Leg, Question, Tree, Stage Brief) with the terms to avoid for each."
@@ -179,7 +179,7 @@ _Avoid_: Execution, invocation, attempt, task run
 _Has_: one Backend, one Binding
 
 **Backend**:
-A pluggable execution adapter the `auto watch` daemon drives through one stdlib-only port — it Starts a Run, reports its Status (running, exited or lost) and Stops it. Only the tmux adapter ships; an ntm or herdr adapter is addable as one file.
+A pluggable execution adapter the `auto watch` daemon drives through one stdlib-only port — it Starts a Run, reports its Status (running, exited or lost) and Stops it. The tmux and herdr adapters ship; another (ntm) is addable as one file.
 _Avoid_: Executor, runner, driver, launcher
 
 ## Skills

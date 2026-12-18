@@ -103,7 +103,7 @@ func TestTaskCreateRejectsBadTimeoutAndBackend(t *testing.T) {
 		{"unparseable timeout", []string{"--timeout", "soon"}, []string{`invalid --timeout "soon"`, "30m"}},
 		{"zero timeout", []string{"--timeout", "0s"}, []string{`invalid --timeout "0s"`}},
 		{"negative timeout", []string{"--timeout=-5m"}, []string{`invalid --timeout "-5m"`}},
-		{"unknown backend", []string{"--backend", "herdr"}, []string{`invalid --backend "herdr"`, "registered backends: tmux"}},
+		{"unknown backend", []string{"--backend", "zellij"}, []string{`invalid --backend "zellij"`, "registered backends: herdr, tmux"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
