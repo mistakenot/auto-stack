@@ -23,6 +23,7 @@ func Run(ctx context.Context, cwd string, backends []string) (string, []model.Do
 		checkClaude(),
 		checkGit(ctx),
 		checkSettings(),
+		checkWatchSettings(backends),
 		checkDaemonUnit(),
 		checkHostConfig(),
 	}

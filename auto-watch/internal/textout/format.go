@@ -41,7 +41,13 @@ func Preview(value string) string {
 func FormatValidationErrors(errs []model.ValidationError) string {
 	lines := make([]string, 0, len(errs))
 	for _, err := range errs {
-		line := fmt.Sprintf("%s (%s.%s): %s", err.Code, err.Path, err.Field, err.Message)
+		// A path that already ends in the field (for example $.default_backend)
+		// is printed as is, not with the field repeated.
+		location := err.Path
+		if err.Field != "" && err.Path != err.Field && !strings.HasSuffix(err.Path, "."+err.Field) {
+			location = err.Path + "." + err.Field
+		}
+		line := fmt.Sprintf("%s (%s): %s", err.Code, location, err.Message)
 		if err.Value != nil {
 			line += fmt.Sprintf(" [value=%v]", err.Value)
 		}

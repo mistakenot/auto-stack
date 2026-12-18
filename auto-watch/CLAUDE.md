@@ -58,7 +58,7 @@ Both are set with `auto watch task create --timeout <duration> --backend <name>`
 { "default_backend": "tmux" }
 ```
 
-A TaskDef with no `backend` field runs on this Backend; a TaskDef's own `backend` always wins; with neither, tmux. The Backend is never auto-detected. The daemon reads the setting once at `auto watch start`, so restart the daemon after changing it. An unknown value stops the start with an `unknown_backend` error naming the registered Backends and the file to fix.
+A TaskDef with no `backend` field runs on this Backend; a TaskDef's own `backend` always wins; with neither, tmux. The Backend is never auto-detected. The daemon reads the setting once at `auto watch start`, so restart the daemon after changing it. An unknown value stops the start with an `unknown_backend` error naming the registered Backends and the file to fix. `auto watch doctor` reports the same error as its failing `watch_settings` check: both call `config.ResolveSettings`, the one load-and-validate path, so they cannot drift.
 
 ### Agent Session id
 
@@ -89,7 +89,7 @@ The `run` resource exposes stored runs. **JSON by default**, `--text` for a huma
 
 ## Health and the heartbeat
 
-The daemon writes `~/.auto/watch/heartbeat.json` (`config.HeartbeatPath()`) at the end of **every** tick: `{pid, last_tick_at, last_ok_tick_at, last_error}`. `last_ok_tick_at` advances only on a successful tick, so a daemon that systemctl still reports active but is wedged (failing every tick) shows a stale value — health, not systemctl, is the source of truth. The write is atomic (temp + rename).
+The daemon writes `~/.auto/watch/heartbeat.json` (`config.HeartbeatPath()`) at the end of **every** tick: `{pid, last_tick_at, last_ok_tick_at, last_error}`. That includes the single tick of `auto watch start --once`. `last_ok_tick_at` advances only on a successful tick, so a daemon that systemctl still reports active but is wedged (failing every tick) shows a stale value — health, not systemctl, is the source of truth. The write is atomic (temp + rename).
 
 `auto watch health` reports runtime warnings (JSON by default, `--json` explicit; exits non-zero when any issue is present). Alongside the existing `old_running_run` / `old_pending_run` / repeated-failure / dedup checks it now reports:
 
@@ -97,6 +97,37 @@ The daemon writes `~/.auto/watch/heartbeat.json` (`config.HeartbeatPath()`) at t
 - `low_disk` — under 1 GiB free on the filesystem holding `~/.auto/watch` (a past crash-loop cause).
 - `backend_unavailable` — a running run whose backend is not registered in this build; it blocks its TaskDef until its deadline. The message carries the remediation.
 - `stop_unconfirmed` — a past-deadline run whose backend `Stop` could not be confirmed is kept running (so no overlapping run starts) and flagged until Stop succeeds or the backend reports it gone.
+
+## Doctor
+
+`auto watch doctor` is the quick, read-only check of a Host: no network, no git fetch, every external call bounded (3s), the store opened read-only and never migrated. Text by default, `--json` for `{status, checks, stats}`. It exits non-zero when any check is `fail`. Each check is `{name, status, message, remediation}` with status `ok` | `warn` | `fail` | `unknown`; `unknown` means the check could not be evaluated (no systemctl, store locked) and never fails the command.
+
+**Start blockers.** Every condition that makes `auto watch start` exit is a `fail` check, so a restart loop under systemd (`Restart=always`) is explained without the daemon running:
+
+- `settings`, `host_config` — the project registry and Host config (the start preflight's fatal checks).
+- `watch_settings` — `~/.auto/watch/settings.json` unreadable, or `default_backend` naming an unregistered Backend. Same message and remediation as the start (`config.ResolveSettings`).
+- `watch_dir` — `~/.auto/watch` (or its nearest existing ancestor) is not a writable directory.
+- `store` — the store cannot be opened or its schema read. A store that does not exist yet is `ok` (start creates it).
+- `hook_addr`, `rpc_addr` — with no daemon running, something already answers on the hook-ingest address or the RPC address, or the RPC socket path is a non-socket file. Checked by dialing, never by binding. The addresses come from `--hook-addr` / `--rpc-addr` on `doctor`, else the installed unit's `ExecStart`, else the defaults.
+
+`tmux`, `claude`, `git`, `daemon_unit` and `project_config` are also reported, but the start only warns on them.
+
+**Daemon liveness.**
+
+- `daemon_service` — the installed unit's state from `systemctl show` (active state, restart count, last exit status). `fail` when the unit is restarting repeatedly (`auto-restart`) or `failed`; `warn` when inactive, or active after 3 or more automatic restarts; `ok` with no unit installed; `unknown` without systemctl or a reachable service manager.
+- `daemon_process` — the pid file against the live process, with the daemon lock as the authority on whether a daemon runs. A daemon that is not running is a `warn`.
+- `heartbeat` — the `stale_heartbeat` rule of `auto watch health` (`daemon.EvaluateHeartbeat`, shared, 3 minutes). Stale while a daemon holds the lock is `fail` (running but not ticking); stale with no daemon is `warn`; a fresh heartbeat carrying `last_error` is `warn`.
+
+**Stats** (`stats` in JSON, a short block in text) never fail the command. A stat that could not be read is `null` and named under `stats.unavailable` with the reason.
+
+- `backends` — `registered`, the effective `default` and its `default_source` (`settings` | `builtin` | `invalid`).
+- `store` — `path`, `schema_version`, `size_bytes` (including the WAL). `disk` — `free_bytes` on the watch dir.
+- `runs` — `active`, `pending`, `running`, `oldest_running_age_seconds`, `past_deadline`.
+- `failures_24h` and `owed_fires` — `total` and `by_reason`.
+- `backoff.task_defs` — `null` for now: the failure-backoff streak lives in the daemon's memory, so another process cannot read it. `owed_fires.by_reason.backoff` counts the fires waiting on it.
+- `projects` — `registered`, `usable`, `skipped`.
+
+`auto watch health` stays the runtime-warning command. New doctor checks go in `internal/doctor` (`diagnose.go` start blockers, `liveness.go`, `stats.go`); when a new fail-fast is added to `newStartCmd`, add its check there too.
 
 ## Debugging a failed run
 

@@ -88,3 +88,43 @@ func ReadHeartbeat(path string) (Heartbeat, error) {
 	}
 	return hb, nil
 }
+
+// HeartbeatStaleAfter is how long after the last successful tick the daemon is
+// considered not ticking. The loop ticks every minute, so three minutes is two
+// missed ticks.
+const HeartbeatStaleAfter = 3 * time.Minute
+
+// HeartbeatState is the verdict on a heartbeat file: the one stale_heartbeat
+// rule that `auto watch health` and `auto watch doctor` both report.
+type HeartbeatState struct {
+	// Stale is true when the heartbeat is missing or unreadable, has never
+	// recorded a successful tick, or recorded one over HeartbeatStaleAfter ago.
+	Stale bool
+	// Message says why it is stale, or how old the last successful tick is.
+	// It carries last_error when the heartbeat has one.
+	Message string
+	// Heartbeat is the parsed file, nil when it could not be read.
+	Heartbeat *Heartbeat
+}
+
+// EvaluateHeartbeat reads the heartbeat at path and applies the stale rule at
+// time now.
+func EvaluateHeartbeat(path string, now time.Time) HeartbeatState {
+	hb, err := ReadHeartbeat(path)
+	if err != nil {
+		return HeartbeatState{Stale: true, Message: fmt.Sprintf("heartbeat missing or unreadable: %v", err)}
+	}
+	state := HeartbeatState{Heartbeat: &hb}
+	if hb.LastOKTickAt == nil {
+		state.Stale = true
+		state.Message = "daemon has not recorded a successful tick"
+	} else {
+		age := now.Sub(hb.LastOKTickAt.UTC())
+		state.Stale = age > HeartbeatStaleAfter
+		state.Message = fmt.Sprintf("last successful tick %s ago", age.Round(time.Second))
+	}
+	if hb.LastError != "" {
+		state.Message += "; last_error: " + hb.LastError
+	}
+	return state
+}

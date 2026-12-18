@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -67,6 +68,16 @@ func newStartCmd(application *app.App) *cobra.Command {
 			}
 			defer func() { _ = db.Close() }()
 
+			// Host-level default Backend. Unlike a bad TaskDef, which the tick
+			// skips per entry, a bad default would misroute every TaskDef with
+			// no backend field, so it is a usage error that stops the start. It
+			// is resolved before the preflight so the start prints this one
+			// message rather than the doctor's watch_settings check as well.
+			defaultBackend, err := loadDefaultBackend(application.Backends.Names())
+			if err != nil {
+				return &ExitError{Code: 1, Err: err}
+			}
+
 			// Startup preflight: the store is already open (openStore above), so
 			// the only remaining fatal checks are the settings dir and host
 			// config. Everything else (tmux, claude, git, an invalid Project
@@ -91,13 +102,6 @@ func newStartCmd(application *app.App) *cobra.Command {
 			hub := bus.NewHub()
 			service := daemon.New(db, application.Backends, cmd.OutOrStdout(), application.Now, hub)
 			service.SetRetentionDays(retentionDays)
-			// Host-level default Backend. Unlike a bad TaskDef, which the tick
-			// skips per entry, a bad default would misroute every TaskDef with
-			// no backend field, so it is a usage error that stops the start.
-			defaultBackend, err := loadDefaultBackend(application.Backends.Names())
-			if err != nil {
-				return &ExitError{Code: 1, Err: err}
-			}
 			if err := service.SetDefaultBackend(defaultBackend); err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
@@ -105,8 +109,16 @@ func newStartCmd(application *app.App) *cobra.Command {
 				if err := writePIDMetadata(); err != nil {
 					return &ExitError{Code: 1, Err: err}
 				}
-				if err := service.Tick(cmd.Context()); err != nil {
-					return &ExitError{Code: 1, Err: err}
+				// A once-tick records the heartbeat like every loop tick, so
+				// `auto watch health` does not report stale_heartbeat after it.
+				tickErr := service.Tick(cmd.Context())
+				if hbWriter := newHeartbeatWriter(cmd.ErrOrStderr()); hbWriter != nil {
+					if hbErr := hbWriter.Record(nowUTC(application.Now), tickErr); hbErr != nil {
+						fmt.Fprintf(cmd.ErrOrStderr(), "autowatch heartbeat write failed: %v\n", hbErr)
+					}
+				}
+				if tickErr != nil {
+					return &ExitError{Code: 1, Err: tickErr}
 				}
 				service.WaitWorkers()
 				time.Sleep(250 * time.Millisecond)
@@ -193,12 +205,7 @@ func newStartCmd(application *app.App) *cobra.Command {
 			// Heartbeat writer: every tick (initial and loop) records liveness so
 			// `auto watch health` can report a stale daemon. A write failure is
 			// logged, never fatal.
-			var hbWriter *daemon.HeartbeatWriter
-			if hbPath, hbErr := config.HeartbeatPath(); hbErr == nil {
-				hbWriter = daemon.NewHeartbeatWriter(hbPath)
-			} else {
-				fmt.Fprintf(cmd.ErrOrStderr(), "autowatch heartbeat disabled: %v\n", hbErr)
-			}
+			hbWriter := newHeartbeatWriter(cmd.ErrOrStderr())
 
 			// Run initial tick, then every loop tick, through the crash-safe
 			// wrapper: a tick error (even a store failure) is logged to stderr and
@@ -260,31 +267,119 @@ func newStartCmd(application *app.App) *cobra.Command {
 
 func newDoctorCmd(application *app.App) *cobra.Command {
 	var jsonOutput bool
+	var hookAddr string
+	var rpcAddr string
 	cmd := &cobra.Command{
 		Use:   "doctor",
-		Short: "Check daemon prerequisites and config health",
+		Short: "Check prerequisites, start blockers and daemon liveness, with ops stats",
+		Long: "Quick, read-only check of everything that stops `auto watch start`, of whether the daemon is running and ticking, " +
+			"and a stats block. Exits non-zero when any check is fail; stats never fail the command.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			status, checks := doctor.Run(cmd.Context(), application.CWD, application.Backends.Names())
+			report := doctor.Diagnose(cmd.Context(), &doctor.Options{
+				CWD:      application.CWD,
+				Backends: application.Backends.Names(),
+				Now:      application.Now,
+				Runner:   application.Runner,
+				HookAddr: hookAddr,
+				RPCAddr:  rpcAddr,
+				DiskFree: diskFreeBytes,
+			})
 			if jsonOutput {
-				if err := textout.WriteJSON(cmd.OutOrStdout(), map[string]any{"status": status, "checks": checks}); err != nil {
+				if err := textout.WriteJSON(cmd.OutOrStdout(), report); err != nil {
 					return &ExitError{Code: 1, Err: err}
 				}
 			} else {
-				for _, check := range checks {
+				for _, check := range report.Checks {
 					fmt.Fprintf(cmd.OutOrStdout(), "%s: %s - %s\n", check.Name, check.Status, check.Message)
 					if check.Remediation != "" {
 						fmt.Fprintf(cmd.OutOrStdout(), "  remediation: %s\n", check.Remediation)
 					}
 				}
+				writeDoctorStats(cmd.OutOrStdout(), &report.Stats)
 			}
-			if doctor.HasFailures(checks) {
+			if doctor.HasFailures(report.Checks) {
 				return &ExitError{Code: 1}
 			}
 			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON")
+	cmd.Flags().StringVar(&hookAddr, "hook-addr", "", "hook-ingest address the daemon is started with (default: the installed unit's, else "+doctor.DefaultHookAddr+")")
+	cmd.Flags().StringVar(&rpcAddr, "rpc-addr", "", "RPC address the daemon is started with (default: the installed unit's, else the unix socket in the watch dir)")
 	return cmd
+}
+
+// writeDoctorStats prints the doctor's ops stats as a short text block. A stat
+// that could not be read prints as "unknown" with the reason at the end.
+func writeDoctorStats(w io.Writer, stats *doctor.Stats) {
+	num := func(value *int64) string {
+		if value == nil {
+			return "unknown"
+		}
+		return strconv.FormatInt(*value, 10)
+	}
+	byReason := func(counts *doctor.CountStats) string {
+		if counts == nil {
+			return "unknown"
+		}
+		reasons := make([]string, 0, len(counts.ByReason))
+		for reason := range counts.ByReason {
+			reasons = append(reasons, reason)
+		}
+		sort.Strings(reasons)
+		parts := make([]string, 0, len(reasons))
+		for _, reason := range reasons {
+			parts = append(parts, fmt.Sprintf("%s=%d", reason, counts.ByReason[reason]))
+		}
+		if len(parts) == 0 {
+			return strconv.Itoa(counts.Total)
+		}
+		return fmt.Sprintf("%d (%s)", counts.Total, strings.Join(parts, " "))
+	}
+
+	fmt.Fprintln(w, "stats:")
+	defaultBackend := stats.Backends.Default
+	if stats.Backends.DefaultSource == "invalid" {
+		defaultBackend = "invalid"
+	}
+	fmt.Fprintf(w, "  backends: %s (default: %s, from %s)\n", strings.Join(stats.Backends.Registered, ", "), defaultBackend, stats.Backends.DefaultSource)
+	schema := "unknown"
+	if stats.Store.SchemaVersion != nil {
+		schema = fmt.Sprintf("v%d", *stats.Store.SchemaVersion)
+	}
+	fmt.Fprintf(w, "  store: schema %s, %s bytes\n", schema, num(stats.Store.SizeBytes))
+	fmt.Fprintf(w, "  disk free: %s bytes on %s\n", num(stats.Disk.FreeBytes), stats.Disk.Path)
+	if runs := stats.Runs; runs != nil {
+		oldest := "none"
+		if runs.OldestRunningAgeSeconds != nil {
+			oldest = (time.Duration(*runs.OldestRunningAgeSeconds) * time.Second).String()
+		}
+		fmt.Fprintf(w, "  runs: active=%d (pending=%d running=%d), oldest running: %s, past deadline: %d\n",
+			runs.Active, runs.Pending, runs.Running, oldest, runs.PastDeadline)
+	} else {
+		fmt.Fprintln(w, "  runs: unknown")
+	}
+	fmt.Fprintf(w, "  failures 24h: %s\n", byReason(stats.Failures24h))
+	backoff := "unknown"
+	if stats.Backoff.TaskDefs != nil {
+		backoff = strconv.Itoa(*stats.Backoff.TaskDefs)
+	}
+	fmt.Fprintf(w, "  TaskDefs in backoff: %s\n", backoff)
+	fmt.Fprintf(w, "  owed fires: %s\n", byReason(stats.OwedFires))
+	if projects := stats.Projects; projects != nil {
+		fmt.Fprintf(w, "  projects: %d registered, %d usable, %d skipped\n", projects.Registered, projects.Usable, projects.Skipped)
+	} else {
+		fmt.Fprintln(w, "  projects: unknown")
+	}
+	keys := make([]string, 0, len(stats.Unavailable))
+	for key := range stats.Unavailable {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		fmt.Fprintf(w, "  unavailable %s: %s\n", key, stats.Unavailable[key])
+	}
 }
 
 func newLogsCmd(application *app.App) *cobra.Command {
@@ -504,6 +599,17 @@ func runTick(ctx context.Context, service *daemon.Service, hb *daemon.HeartbeatW
 	}
 }
 
+// newHeartbeatWriter returns the writer for heartbeat.json, or nil (logged to
+// stderr) when its path cannot be resolved. A missing heartbeat is never fatal.
+func newHeartbeatWriter(stderr io.Writer) *daemon.HeartbeatWriter {
+	hbPath, err := config.HeartbeatPath()
+	if err != nil {
+		fmt.Fprintf(stderr, "autowatch heartbeat disabled: %v\n", err)
+		return nil
+	}
+	return daemon.NewHeartbeatWriter(hbPath)
+}
+
 func collectHealth(ctx context.Context, db *store.Store, now func() time.Time) (string, []model.HealthIssue, error) {
 	current := nowUTC(now)
 	issues := []model.HealthIssue{}
@@ -626,10 +732,7 @@ func collectHealthWithBackends(ctx context.Context, db *store.Store, now func() 
 	return status, issues, nil
 }
 
-const (
-	heartbeatStaleAfter = 3 * time.Minute
-	oneGiB              = int64(1) << 30
-)
+const oneGiB = int64(1) << 30
 
 // diskFreeBytes reports the bytes available to an unprivileged process on the
 // filesystem holding path. It is a package var so tests can inject a low value
@@ -647,36 +750,18 @@ func statfsFreeBytes(path string) (int64, error) {
 
 // heartbeatIssues reports a stale_heartbeat issue (with age and last_error) when
 // the daemon heartbeat is missing, unreadable, has never recorded a successful
-// tick, or recorded one over heartbeatStaleAfter ago.
+// tick, or recorded one too long ago. The rule itself is
+// daemon.EvaluateHeartbeat, shared with `auto watch doctor`.
 func heartbeatIssues(now time.Time) []model.HealthIssue {
 	hbPath, err := config.HeartbeatPath()
 	if err != nil {
 		return nil
 	}
-	hb, readErr := daemon.ReadHeartbeat(hbPath)
-	if readErr != nil {
-		return []model.HealthIssue{{
-			Type:     "stale_heartbeat",
-			Severity: "warn",
-			Message:  fmt.Sprintf("heartbeat missing or unreadable: %v", readErr),
-		}}
+	state := daemon.EvaluateHeartbeat(hbPath, now)
+	if !state.Stale {
+		return nil
 	}
-	if hb.LastOKTickAt == nil {
-		msg := "daemon has not recorded a successful tick"
-		if hb.LastError != "" {
-			msg += "; last_error: " + hb.LastError
-		}
-		return []model.HealthIssue{{Type: "stale_heartbeat", Severity: "warn", Message: msg}}
-	}
-	age := now.Sub(hb.LastOKTickAt.UTC())
-	if age > heartbeatStaleAfter {
-		msg := fmt.Sprintf("last successful tick %s ago", age.Round(time.Second))
-		if hb.LastError != "" {
-			msg += "; last_error: " + hb.LastError
-		}
-		return []model.HealthIssue{{Type: "stale_heartbeat", Severity: "warn", Message: msg}}
-	}
-	return nil
+	return []model.HealthIssue{{Type: "stale_heartbeat", Severity: "warn", Message: state.Message}}
 }
 
 func writePIDMetadata() error {
@@ -721,15 +806,12 @@ func writePIDMetadataWithAddrs(rpcAddr, hookAddr string) error {
 
 // loadDefaultBackend reads default_backend from the global watch settings and
 // validates it against the registered Backend names. Empty means "not set".
+// The load and the validation are config.ResolveSettings, the same call the
+// doctor's watch_settings check makes.
 func loadDefaultBackend(backends []string) (string, error) {
-	settings, err := config.LoadSettings()
+	settings, err := config.ResolveSettings(backends)
 	if err != nil {
-		return "", fmt.Errorf("load global watch settings: %w; fix or remove the file", err)
-	}
-	if errs := config.ValidateSettings(settings, backends); len(errs) > 0 {
-		path, _ := config.SettingsPath()
-		return "", fmt.Errorf("global watch settings are invalid:\n%s\nset default_backend in %s to one of: %s, or remove it to use %s",
-			textout.FormatValidationErrors(errs), path, strings.Join(backends, ", "), model.DefaultBackend)
+		return "", err
 	}
 	return settings.DefaultBackend, nil
 }
