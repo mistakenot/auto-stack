@@ -25,7 +25,7 @@ func New(stdout, stderr io.Writer) *App {
 		Stderr:   stderr,
 		CWD:      cwd,
 		Now:      time.Now,
-		Backends: backend.NewRegistry(&backend.Tmux{}),
+		Backends: backend.NewRegistry(&backend.Tmux{}, &backend.Herdr{}),
 		Runner:   shell.ExecRunner{},
 	}
 }

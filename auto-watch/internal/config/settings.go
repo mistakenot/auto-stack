@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	sharedconfig "github.com/mistakenot/auto-shared/config"
 	"github.com/mistakenot/auto-watch/internal/model"
+	"github.com/mistakenot/auto-watch/internal/textout"
 )
 
 const settingsFileName = "settings.json"
@@ -70,4 +72,48 @@ func ValidateSettings(settings Settings, backends []string) []model.ValidationEr
 		})
 	}
 	return errs
+}
+
+// SettingsError is why the global watch settings stop `auto watch start`. The
+// message and the remediation are separate so `auto watch start` (which prints
+// both) and `auto watch doctor` (which reports them as a check) say the same
+// thing.
+type SettingsError struct {
+	Message     string
+	Remediation string
+}
+
+func (e *SettingsError) Error() string {
+	return e.Message + "\n" + e.Remediation
+}
+
+// ResolveSettings loads the global watch settings and validates them against
+// the registered Backend names. It is the one load-and-validate path shared by
+// `auto watch start` and `auto watch doctor`, so the two cannot drift: any
+// error it returns is a *SettingsError and stops the start.
+func ResolveSettings(backends []string) (Settings, error) {
+	path, err := SettingsPath()
+	if err != nil {
+		return Settings{}, &SettingsError{
+			Message:     fmt.Sprintf("cannot resolve the global watch settings path: %v", err),
+			Remediation: "set HOME to the daemon user's home directory",
+		}
+	}
+	settings, err := LoadSettings()
+	if err != nil {
+		return Settings{}, &SettingsError{
+			Message:     fmt.Sprintf("load global watch settings: %v", err),
+			Remediation: "fix or remove " + path,
+		}
+	}
+	if errs := ValidateSettings(settings, backends); len(errs) > 0 {
+		registered := append([]string(nil), backends...)
+		sort.Strings(registered)
+		return Settings{}, &SettingsError{
+			Message: "global watch settings are invalid:\n" + textout.FormatValidationErrors(errs),
+			Remediation: fmt.Sprintf("set default_backend in %s to one of: %s, or remove it to use %s",
+				path, strings.Join(registered, ", "), model.DefaultBackend),
+		}
+	}
+	return settings, nil
 }

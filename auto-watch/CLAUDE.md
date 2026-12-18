@@ -24,15 +24,30 @@ A run's execution is **pluggable**, not welded to tmux. The daemon drives every 
 
 - `backend.Backend` is the port: `Name()`, `Start(ctx, *StartSpec) (Binding, error)`, `Status(ctx, binding, runDir) (Status, error)`, `Stop(ctx, binding)`, `Find(ctx, name) (Binding, bool, error)` and `List(ctx, owner) ([]Binding, error)`. A `Binding` is the opaque `(Manager, Target)` pair that says where a run executes (the same vocabulary auto-mail uses); nothing physical beyond that pair is derivable from it.
 - `backend.Status` reports liveness as `StatusState` — `StatusRunning`, `StatusExited` (with `ExitCode *int`, nil when the exit was recorded but the code is unknown), or `StatusLost` (vanished without completing).
-- `backend.Registry` (`NewRegistry(...backends)`, `Get(name)`) resolves a backend by name. The empty name resolves to the default, `backend.DefaultBackendName` = `"tmux"`, so configs with no `backend` field keep working. The one shipped adapter is `backend.Tmux` (`Name()` → `"tmux"`).
+- `backend.Registry` (`NewRegistry(...backends)`, `Get(name)`) resolves a backend by name. The empty name resolves to the default, `backend.DefaultBackendName` = `"tmux"`, so configs with no `backend` field keep working. The shipped adapters are `backend.Tmux` (`Name()` → `"tmux"`) and `backend.Herdr` (`Name()` → `"herdr"`, see below); both are registered in `app.New`.
 - `Find` returns the Binding of the run started under a name (`runner.ScheduledRunName`) if the manager still holds it; `List` returns every run the manager holds for an owner (the `StartSpec.Owner` a run was started with — the daemon passes `<project id>@<instance id>`, see "Crash-safe worker start"; tmux stores it as the `@auto_owner` session option). No such run, and no running manager, are an empty result, never an error. A run whose command exited but whose session the manager kept is still found until `Stop`.
 - `StartSpec` also carries `ProjectPath` (the Project's primary checkout, where `WorkDir` may be a worktree of it), `Label` (a display name) and `AgentSessionID` (see below). tmux ignores all three; they exist for adapters with a visible surface.
-- `backend.Annotator` is an optional capability, found by type assertion: `Annotate(ctx, binding, state, message)` pushes a display state (`working` | `blocked` | `done` | `failed`) for a run. tmux does not implement it. The daemon calls it when a run starts and when it reaches a terminal state, best-effort: its error is discarded and never fails or changes a run. Liveness always comes from `Status`, never from what was annotated.
+- `backend.Annotator` is an optional capability, found by type assertion: `Annotate(ctx, binding, state, message)` pushes a display state (`working` | `blocked` | `done` | `failed`) for a run. tmux does not implement it; herdr does. The daemon calls it when a run starts and when it reaches a terminal state, best-effort: its error is discarded and never fails or changes a run. Liveness always comes from `Status`, never from what was annotated.
 - `backend.ErrStartUncertain` is returned by `Start` alongside a valid `Binding` when the adapter created a run but could not confirm the launched command is alive. The caller records the binding and lets `Status` and the deadline own it, so a possibly-live command is never re-dispatched.
 
 ### The shared completion contract
 
 Exit semantics are identical across adapters because the wrapper, not the adapter, owns completion. `backend.WriteLaunchScript(*LaunchSpec)` writes a `launch.sh` into the run's `RunDir` that `cd`s into the work dir, tees combined stdout/stderr into the output file, runs the inner command, and writes the exit code **atomically** (temp file + rename) into `<RunDir>/exit-code` (`backend.ExitCodeFile`). `backend.ReadExit(runDir)` reads it back: a parseable integer is the code; a present-but-malformed file is "exited, code unknown" (never pins a run to running); a missing file means no exit recorded. `Status` checks this contract first and only asks the manager about session liveness when no exit was recorded. The tmux adapter also asks whether the session's pane is dead: remain-on-exit keeps a session after its wrapper dies, so a surviving session with a dead pane and no exit-code file is `StatusLost` (failed `session_lost` after the 2m lost grace), not running, and the adapter removes that dead session.
+
+### The herdr adapter
+
+`backend.Herdr` (`auto-shared/backend/herdr.go`) runs a TaskDef with `"backend": "herdr"` (or a Host `default_backend` of `herdr`) in a pane of the Host's running herdr session, by shelling out to the `herdr` CLI (>= 0.9.0, on the daemon's PATH). It is opt-in: tmux stays the default and nothing auto-detects herdr.
+
+- **Where a run appears.** A claude run (its `WorkDir` is a worktree of `ProjectPath`) gets a Space of its own under the Project, via `herdr worktree open --cwd <Project> --path <worktree> --label <run name> --no-focus`. A bash run (in the primary checkout) gets a tab in the Project's open Space (`herdr worktree list` finds it, then `herdr tab create`), or a Space of its own (`herdr workspace create`) when the Project has none open. Nothing takes focus. herdr reports any Space opened at the checkout as the Project's, so a second bash run lands as a tab in the Space the first was given. If the Project has no open Space, `herdr worktree open` opens the Project's Space as well, and it stays after the run.
+- **Launch.** `herdr pane run <pane> '<launch.sh>'` types the launch script into the pane's interactive shell and returns at once, after the user's shell rc files. `Start` cannot confirm the script began: if an rc file prompts or never reaches a prompt, the run stays `running` with no exit recorded until its deadline reaps it (`run_timeout`).
+- **Identity and discovery.** A run is identified by the `terminal_id` herdr gave its pane, which never changes and is not reused. `Status`, `Stop` and `Annotate` act on a pane only while it still has that terminal id, so the adapter never closes or reports on a pane it did not create. `Start` also sets the pane's label (`herdr pane rename`) to `autowatch:<owner>:<run name>`; `Find` and `List` read that tag from `herdr pane list`. The label is discovery only: a person renaming the pane hides the run from `Find` and `List` but changes nothing else (herdr itself leaves the label alone, through `report-agent` and agent detection). `Binding.Target` (also the run's `session_name`) is `ws=<id>,tab=<id>,pane=<id>,term=<terminal id>,owner=<owner>,name=<run name>`.
+- **Status.** The exit-code file first. Otherwise `herdr pane get`: the run's pane is `StatusRunning`; `pane_not_found`, `tab_not_found`, `workspace_not_found` and `server_not_running` are `StatusLost` (a stopped server has no panes). A pane id that now names a different terminal is an **error**, not lost, as is any other failure including a missing or hung `herdr`: the daemon leaves such a run alone until its deadline, so it is neither failed `session_lost` nor dispatched a second time. Unlike tmux, herdr cannot tell a wrapper killed before it recorded an exit from one still at work (the pane's shell outlives the script), so that case waits for the deadline too.
+- **Stop.** `herdr tab close` on the run's own tab, and nothing else; the adapter never calls `workspace close`. herdr closes a Space with its last tab, so a Space that holds only the run goes with it, and a Space another run or a person also has a tab in stays. Already gone is success, and a pane id that now names a different terminal is a no-op. It never removes the git worktree (the daemon does) and never starts or stops a herdr server.
+- **Annotate.** `herdr pane report-agent --state <working|blocked|idle> --seq <n> [--message …] <pane>`, with `--source` and `--agent` both set to `autowatch`; `done` and `failed` both show as `idle`, told apart by the message. herdr drops a report whose `--seq` is not higher than the last, so the sequence is clock-based.
+- **Timeouts.** Every herdr call is bounded (10s; `Herdr.Timeout` overrides), and the whole of `Start` shares one such budget, so a hung herdr costs a tick seconds, not minutes.
+- **Socket.** The adapter passes no session flag: herdr uses the default socket (`~/.config/herdr/herdr.sock`) unless the daemon's environment carries `HERDR_SOCKET_PATH`.
+- **CLI surface.** Every invocation is one typed `cli*` method in `herdr.go`, parsing herdr's JSON envelope (`{"result":…}` on stdout; `{"error":{"code":…}}` on **stderr** with exit 1). Commands used: `worktree open`, `worktree list`, `workspace create`, `tab create`, `tab close`, `pane rename`, `pane run`, `pane get`, `pane list`, `pane report-agent`.
+- **Tests.** The default tests put a fake `herdr` on PATH (the test binary re-executed through a shim; see `herdr_test.go`), so CI needs no herdr. `AUTOWATCH_HERDR_E2E=1 go test ./backend/ -run TestHerdrRealCLI` (in `auto-shared`) drives the real CLI against the running herdr server (`TestHerdrRealCLI` and `TestHerdrRealCLISharedSpace`): the tests create only uniquely labelled Spaces and tabs of their own and close only those.
 
 ### Adding a backend adapter
 
@@ -58,7 +73,7 @@ Both are set with `auto watch task create --timeout <duration> --backend <name>`
 { "default_backend": "tmux" }
 ```
 
-A TaskDef with no `backend` field runs on this Backend; a TaskDef's own `backend` always wins; with neither, tmux. The Backend is never auto-detected. The daemon reads the setting once at `auto watch start`, so restart the daemon after changing it. An unknown value stops the start with an `unknown_backend` error naming the registered Backends and the file to fix.
+A TaskDef with no `backend` field runs on this Backend; a TaskDef's own `backend` always wins; with neither, tmux. The Backend is never auto-detected. The daemon reads the setting once at `auto watch start`, so restart the daemon after changing it. An unknown value stops the start with an `unknown_backend` error naming the registered Backends and the file to fix. `auto watch doctor` reports the same error as its failing `watch_settings` check: both call `config.ResolveSettings`, the one load-and-validate path, so they cannot drift.
 
 ### Agent Session id
 
@@ -101,7 +116,7 @@ The `run` resource exposes stored runs. **JSON by default**, `--text` for a huma
 
 ## Health and the heartbeat
 
-The daemon writes `~/.auto/watch/heartbeat.json` (`config.HeartbeatPath()`) at the end of **every** tick: `{pid, last_tick_at, last_ok_tick_at, last_error}`. `last_ok_tick_at` advances only on a successful tick, so a daemon that systemctl still reports active but is wedged (failing every tick) shows a stale value — health, not systemctl, is the source of truth. The write is atomic (temp + rename).
+The daemon writes `~/.auto/watch/heartbeat.json` (`config.HeartbeatPath()`) at the end of **every** tick: `{pid, last_tick_at, last_ok_tick_at, last_error}`. That includes the single tick of `auto watch start --once`. `last_ok_tick_at` advances only on a successful tick, so a daemon that systemctl still reports active but is wedged (failing every tick) shows a stale value — health, not systemctl, is the source of truth. The write is atomic (temp + rename).
 
 `auto watch health` reports runtime warnings (JSON by default, `--json` explicit; exits non-zero when any issue is present). Alongside the existing `old_running_run` / `old_pending_run` / repeated-failure / dedup checks it now reports:
 
@@ -109,6 +124,37 @@ The daemon writes `~/.auto/watch/heartbeat.json` (`config.HeartbeatPath()`) at t
 - `low_disk` — under 1 GiB free on the filesystem holding `~/.auto/watch` (a past crash-loop cause).
 - `backend_unavailable` — a running run whose backend is not registered in this build; it blocks its TaskDef until its deadline. The message carries the remediation.
 - `stop_unconfirmed` — a past-deadline run whose backend `Stop` could not be confirmed is kept running (so no overlapping run starts) and flagged until Stop succeeds or the backend reports it gone.
+
+## Doctor
+
+`auto watch doctor` is the quick, read-only check of a Host: no network, no git fetch, every external call bounded (3s), the store opened read-only and never migrated. Text by default, `--json` for `{status, checks, stats}`. It exits non-zero when any check is `fail`. Each check is `{name, status, message, remediation}` with status `ok` | `warn` | `fail` | `unknown`; `unknown` means the check could not be evaluated (no systemctl, store locked) and never fails the command.
+
+**Start blockers.** Every condition that makes `auto watch start` exit is a `fail` check, so a restart loop under systemd (`Restart=always`) is explained without the daemon running:
+
+- `settings`, `host_config` — the project registry and Host config (the start preflight's fatal checks).
+- `watch_settings` — `~/.auto/watch/settings.json` unreadable, or `default_backend` naming an unregistered Backend. Same message and remediation as the start (`config.ResolveSettings`).
+- `watch_dir` — `~/.auto/watch` (or its nearest existing ancestor) is not a writable directory.
+- `store` — the store cannot be opened or its schema read. A store that does not exist yet is `ok` (start creates it).
+- `hook_addr`, `rpc_addr` — with no daemon running, something already answers on the hook-ingest address or the RPC address, or the RPC socket path is a non-socket file. Checked by dialing, never by binding. The addresses come from `--hook-addr` / `--rpc-addr` on `doctor`, else the installed unit's `ExecStart`, else the defaults.
+
+`tmux`, `claude`, `git`, `daemon_unit` and `project_config` are also reported, but the start only warns on them.
+
+**Daemon liveness.**
+
+- `daemon_service` — the installed unit's state from `systemctl show` (active state, restart count, last exit status). `fail` when the unit is restarting repeatedly (`auto-restart`) or `failed`; `warn` when inactive, or active after 3 or more automatic restarts; `ok` with no unit installed; `unknown` without systemctl or a reachable service manager.
+- `daemon_process` — the pid file against the live process, with the daemon lock as the authority on whether a daemon runs. A daemon that is not running is a `warn`.
+- `heartbeat` — the `stale_heartbeat` rule of `auto watch health` (`daemon.EvaluateHeartbeat`, shared, 3 minutes). Stale while a daemon holds the lock is `fail` (running but not ticking); stale with no daemon is `warn`; a fresh heartbeat carrying `last_error` is `warn`.
+
+**Stats** (`stats` in JSON, a short block in text) never fail the command. A stat that could not be read is `null` and named under `stats.unavailable` with the reason.
+
+- `backends` — `registered`, the effective `default` and its `default_source` (`settings` | `builtin` | `invalid`).
+- `store` — `path`, `schema_version`, `size_bytes` (including the WAL). `disk` — `free_bytes` on the watch dir.
+- `runs` — `active`, `pending`, `running`, `oldest_running_age_seconds`, `past_deadline`.
+- `failures_24h` and `owed_fires` — `total` and `by_reason`.
+- `backoff.task_defs` — `null` for now: the failure-backoff streak lives in the daemon's memory, so another process cannot read it. `owed_fires.by_reason.backoff` counts the fires waiting on it.
+- `projects` — `registered`, `usable`, `skipped`.
+
+`auto watch health` stays the runtime-warning command. New doctor checks go in `internal/doctor` (`diagnose.go` start blockers, `liveness.go`, `stats.go`); when a new fail-fast is added to `newStartCmd`, add its check there too.
 
 ## Debugging a failed run
 
