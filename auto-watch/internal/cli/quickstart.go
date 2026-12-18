@@ -46,7 +46,7 @@ auto watch trigger add-task --trigger daily --task regression-review
 
 Task options:
 - ` + "`" + `--timeout` + "`" + ` — a Go duration (e.g. ` + "`" + `30m` + "`" + `, ` + "`" + `2h` + "`" + `) bounding each run; a run past it is stopped and failed with reason ` + "`" + `timed_out` + "`" + `. Default 2h.
-- ` + "`" + `--backend` + "`" + ` — the execution backend the run starts on. Default (and the only one shipped) is ` + "`" + `tmux` + "`" + `.
+- ` + "`" + `--backend` + "`" + ` — the execution backend the run starts on. Default is ` + "`" + `tmux` + "`" + `; ` + "`" + `herdr` + "`" + ` (needs herdr 0.9.0 or newer running on this Host) opens each run in a herdr Space or tab.
 - ` + "`" + `task create` + "`" + ` replaces the whole task: re-creating it without a flag resets that option to its default.
 
 Cron expressions are 5-field (minute hour dom month dow), evaluated in the host's local timezone.
