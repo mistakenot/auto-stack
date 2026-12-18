@@ -257,8 +257,31 @@ func TestStartFailsFastOnInvalidQuarantineSetting(t *testing.T) {
 	writeTestFile(t, settingsPath, `{"quarantine_after_failures":-1}`)
 
 	_, stderr, code := env.RunCLI(repoRoot, "start", "--once")
-	if code == 0 || !strings.Contains(stderr, "quarantine_after_failures is -1") || !strings.Contains(stderr, settingsPath) {
+	if code == 0 || !strings.Contains(stderr, "invalid_quarantine_after_failures ($.quarantine_after_failures)") || !strings.Contains(stderr, "set quarantine_after_failures in "+settingsPath) {
 		t.Fatalf("start with a negative quarantine_after_failures: code %d stderr %q", code, stderr)
+	}
+	if strings.Contains(stderr, "default_backend") {
+		t.Fatalf("remediation names default_backend, which is not what is wrong: %q", stderr)
+	}
+
+	// doctor reports the same condition, through the same shared path, as a
+	// failing watch_settings check with the same message and remediation.
+	stdout, _, code := env.RunCLI(repoRoot, "doctor", "--json")
+	var report struct {
+		Checks []model.DoctorCheck `json:"checks"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+		t.Fatalf("doctor --json: %v\n%s", err, stdout)
+	}
+	var settingsCheck model.DoctorCheck
+	for _, check := range report.Checks {
+		if check.Name == "watch_settings" {
+			settingsCheck = check
+		}
+	}
+	if code == 0 || settingsCheck.Status != "fail" || !strings.Contains(stderr, settingsCheck.Message) || !strings.Contains(stderr, settingsCheck.Remediation) ||
+		!strings.Contains(settingsCheck.Remediation, "set quarantine_after_failures in "+settingsPath) {
+		t.Fatalf("doctor watch_settings = %+v (exit %d), want a fail carrying start's message and remediation:\n%s", settingsCheck, code, stderr)
 	}
 
 	errs := watchconfig.ValidateSettings(watchconfig.Settings{QuarantineAfterFailures: -1}, []string{"tmux"})

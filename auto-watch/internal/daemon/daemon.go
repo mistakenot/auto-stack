@@ -83,6 +83,14 @@ type Service struct {
 	// configWarningsSeen dedups repeated config_warning / validation events so the
 	// same warning is logged once rather than every tick. Guarded by dispatchMu.
 	configWarningsSeen map[string]bool
+
+	// crashHook is test-only: startWorker calls it at each named crash point so
+	// a test can stop the start dead there (by panicking). Never set in
+	// production.
+	crashHook func(point string)
+	// orphansReconciled is set once the startup reconcile has completed a clean
+	// pass. Guarded by dispatchMu.
+	orphansReconciled bool
 }
 
 // configError marks a tickProject failure as a configuration fault (unloadable
@@ -335,6 +343,11 @@ func (l *Lock) Release() error {
 }
 
 func (s *Service) Tick(ctx context.Context) error {
+	// Startup reconcile, before anything is reaped or dispatched: a no-op once
+	// one pass has completed cleanly.
+	if err := s.ReconcileOrphans(ctx); err != nil {
+		return err
+	}
 	if err := s.Reap(ctx); err != nil {
 		return err
 	}
@@ -541,6 +554,20 @@ func (s *Service) Reap(ctx context.Context) error {
 			s.dispatchMu.Unlock()
 			continue
 		}
+		// A stale pending run may have got as far as a live session and a
+		// worktree before its start died. End both before failing the run, or
+		// the TaskDef is dispatched again beside the still-running original.
+		cleaned, cleanErr := s.cleanupPendingStart(ctx, &fresh)
+		if cleanErr != nil {
+			s.dispatchMu.Unlock()
+			return cleanErr
+		}
+		if !cleaned {
+			// The session could not be confirmed gone: keep the run pending so
+			// nothing overlaps it, and try again next tick.
+			s.dispatchMu.Unlock()
+			continue
+		}
 		updated, err := s.markTerminal(ctx, &fresh, model.RunFailed, nil, now, message, "")
 		if err != nil {
 			s.dispatchMu.Unlock()
@@ -571,6 +598,258 @@ func (s *Service) Reap(ctx context.Context) error {
 			return logErr
 		}
 	}
+	return nil
+}
+
+// cleanupPendingStart ends whatever a pending run's interrupted start left
+// behind: the session started under the run's name (found with Backend.Find, so
+// it works even when the Binding was never saved) and the worktree the row
+// names. Only a session tagged with this daemon's own instance is stopped: run
+// names repeat across stores, so a same-named session of another daemon, or an
+// untagged one from an older build, is left alone. It reports false when the session could not be confirmed gone (Find or
+// Stop failed); the caller then leaves the run pending. A worktree that cannot
+// be removed does not hold the run back: it is warned about and left to the
+// TTL sweep. The returned error is a store failure only. Callers hold
+// dispatchMu.
+func (s *Service) cleanupPendingStart(ctx context.Context, run *model.RunRecord) (bool, error) {
+	// The name is deterministic, so a row whose start died before the intent was
+	// written (or one from before intent was recorded) is still looked up.
+	name := run.SessionName
+	if name == "" {
+		name = runner.ScheduledRunName(run.ID, run.TaskID)
+	}
+	backendName := run.Backend
+	if backendName == "" {
+		backendName = s.defaultBackend
+	}
+	if b, ok := s.Backends.Get(backendName); !ok {
+		// Nothing can look for or stop a session on this Backend: fail the run
+		// anyway, but say a session may be left behind.
+		if err := s.systemWarning(ctx, run, fmt.Sprintf("pending run %d failed without checking for its session", run.ID), s.backendUnavailable(run)); err != nil {
+			return false, err
+		}
+	} else {
+		owner, err := s.sessionOwner(run.ProjectID)
+		var binding backend.Binding
+		found := false
+		if err == nil {
+			binding, found, err = findOwnSession(ctx, b, name, owner)
+		}
+		if err == nil && found {
+			err = b.Stop(ctx, binding)
+		}
+		if err != nil {
+			// Warn once per run and error, not every tick. dispatchMu is held, so
+			// the map is read directly (warningSeen would take the lock again).
+			key := fmt.Sprintf("pending-stop:%d:%s", run.ID, err.Error())
+			if s.configWarningsSeen[key] {
+				return false, nil
+			}
+			s.configWarningsSeen[key] = true
+			return false, s.systemWarning(ctx, run, fmt.Sprintf("pending run %d kept: its session could not be confirmed stopped", run.ID), err)
+		}
+		if found {
+			if err := s.logEvent(ctx, &store.EventInput{
+				Timestamp: s.Now(),
+				Level:     "warn",
+				EventType: "pending_session_stopped",
+				ProjectID: run.ProjectID,
+				TriggerID: run.TriggerID,
+				TaskID:    run.TaskID,
+				RunID:     &run.ID,
+				Message:   fmt.Sprintf("stopped the session of pending run %d, whose start never completed", run.ID),
+				Metadata:  map[string]any{"backend": binding.Manager, "target": binding.Target, "session_name": name},
+			}); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	if wt := strings.TrimSpace(run.WorktreePath); wt != "" {
+		var err error
+		if _, statErr := os.Stat(wt); os.IsNotExist(statErr) {
+			// The start died between recording the intent and creating it.
+			err = s.Store.ClearRunWorktreePath(ctx, run.ID)
+			run.WorktreePath = ""
+		} else {
+			err = s.removeWorktree(ctx, run, "pending_start_cleanup")
+		}
+		if err != nil {
+			if logErr := s.systemWarning(ctx, run, fmt.Sprintf("pending run %d worktree removal failed", run.ID), err); logErr != nil {
+				return false, logErr
+			}
+		}
+	}
+	return true, nil
+}
+
+// sessionOwner is the StartSpec.Owner a run of projectID is started with, and
+// so the owner this daemon lists by: the Project id scoped to this store's
+// instance id ("<project>@<instance>"). The daemon lock is per store, so two
+// daemons with different stores can know the same Project and share one
+// manager; the instance keeps each to its own sessions. A session tagged by an
+// older build (bare Project id) matches no instance and is left alone.
+func (s *Service) sessionOwner(projectID string) (string, error) {
+	instance, err := s.Store.InstanceID()
+	if err != nil {
+		return "", fmt.Errorf("resolve watch instance id: %w", err)
+	}
+	return projectID + "@" + instance, nil
+}
+
+// findOwnSession is Backend.Find restricted to this daemon's sessions: the
+// session named name counts only if the manager also lists it under owner. Run
+// names repeat across stores (run ids restart at 1), so a bare Find could hand
+// back another daemon's session.
+func findOwnSession(ctx context.Context, b backend.Backend, name, owner string) (backend.Binding, bool, error) {
+	binding, found, err := b.Find(ctx, name)
+	if err != nil || !found {
+		return backend.Binding{}, false, err
+	}
+	held, err := b.List(ctx, owner)
+	if err != nil {
+		return backend.Binding{}, false, err
+	}
+	if slices.Contains(held, binding) {
+		return binding, true, nil
+	}
+	return backend.Binding{}, false, nil
+}
+
+// ReconcileOrphans ends every session this daemon started (tagged with its own
+// store's instance id, see sessionOwner) for a known Project that no active run
+// row points at, and logs each as orphan_session_stopped. A session of another
+// daemon instance, or one with no instance in its tag, is never touched. It is
+// the startup reconcile: Tick runs it until one pass completes cleanly, so a
+// session left by a previous daemon life (a crash mid-start, a failed store
+// write) does not run on unseen.
+//
+// A session is claimed by a running run through its recorded Binding, and by
+// every active run through Backend.Find on its name, so a pending run's session is
+// left to Reap's pending branch. Projects are the registered ones plus every
+// Project a stored run names. It holds dispatchMu, so no start is in flight
+// while it looks. A Backend that cannot be listed, or a session that cannot be
+// stopped, is warned about and makes the pass incomplete; only a store failure
+// is returned.
+func (s *Service) ReconcileOrphans(ctx context.Context) error {
+	s.dispatchMu.Lock()
+	defer s.dispatchMu.Unlock()
+	if s.orphansReconciled {
+		return nil
+	}
+	now := s.Now()
+	// An incomplete pass is retried every tick, so each distinct warning is
+	// logged once, not once per tick. dispatchMu is held: the map is used
+	// directly (warningSeen would take the lock again).
+	warn := func(projectID, message string, meta map[string]any) error {
+		key := fmt.Sprintf("reconcile:%s:%s:%v:%v:%v", projectID, message, meta["backend"], meta["target"], meta["error"])
+		if s.configWarningsSeen[key] {
+			return nil
+		}
+		s.configWarningsSeen[key] = true
+		return s.logEvent(ctx, &store.EventInput{
+			Timestamp: now, Level: "warn", EventType: "system_warning", ProjectID: projectID, Message: message, Metadata: meta,
+		})
+	}
+	if _, err := s.sessionOwner(""); err != nil {
+		// Without an instance id nothing can be told apart from another
+		// daemon's sessions, so nothing is listed or stopped.
+		return warn("", "orphan reconcile skipped: no instance id", map[string]any{"error": err.Error()})
+	}
+
+	owners := map[string]struct{}{}
+	if settingsPath, err := config.ProjectsPath(); err == nil {
+		if settings, err := config.LoadGlobalConfig(settingsPath); err == nil {
+			usable, _ := config.UsableGlobalConfig(settings)
+			for _, project := range usable.Projects {
+				owners[project.ID] = struct{}{}
+			}
+		}
+	}
+	runs, err := s.Store.ListRunsFiltered(ctx, nil)
+	if err != nil {
+		return err
+	}
+	type claim struct{ manager, target string }
+	claimed := map[claim]struct{}{}
+	clean := true
+	for i := range runs {
+		run := &runs[i]
+		owners[run.ProjectID] = struct{}{}
+		switch run.State {
+		case model.RunRunning, model.RunPending:
+			if run.State == model.RunRunning {
+				claimed[claim{run.Backend, run.BackendTarget}] = struct{}{}
+			}
+			// Every active run also claims the session held under its name. For
+			// a pending run that is the only link; for a running run it covers a
+			// manager whose Target for the same run can change after Start (a
+			// herdr pane moved to another tab), which must not look like an orphan.
+			name := runner.ScheduledRunName(run.ID, run.TaskID)
+			backendName := run.Backend
+			if backendName == "" {
+				backendName = s.defaultBackend
+			}
+			b, ok := s.Backends.Get(backendName)
+			if !ok {
+				continue
+			}
+			owner, _ := s.sessionOwner(run.ProjectID)
+			binding, found, err := findOwnSession(ctx, b, name, owner)
+			if err != nil {
+				// Unknown whether this pending run holds a session: stop nothing
+				// this pass rather than risk ending it; the next tick retries.
+				return warn(run.ProjectID, "orphan reconcile could not look up an active run's session", map[string]any{"backend": b.Name(), "run_id": run.ID, "error": err.Error()})
+			}
+			if found {
+				claimed[claim{binding.Manager, binding.Target}] = struct{}{}
+			}
+		}
+	}
+
+	ownerIDs := make([]string, 0, len(owners))
+	for id := range owners {
+		ownerIDs = append(ownerIDs, id)
+	}
+	sort.Strings(ownerIDs)
+	for _, backendName := range s.Backends.Names() {
+		b, _ := s.Backends.Get(backendName)
+		for _, projectID := range ownerIDs {
+			// Only sessions tagged with this daemon's own instance are listed, so
+			// another daemon's sessions for the same Project, and untagged ones
+			// from an older build, are never seen here, let alone stopped.
+			owner, _ := s.sessionOwner(projectID)
+			held, err := b.List(ctx, owner)
+			if err != nil {
+				clean = false
+				if logErr := warn(projectID, "orphan reconcile could not list a backend's sessions", map[string]any{"backend": backendName, "error": err.Error()}); logErr != nil {
+					return logErr
+				}
+				break
+			}
+			for _, binding := range held {
+				if _, ok := claimed[claim{binding.Manager, binding.Target}]; ok {
+					continue
+				}
+				meta := map[string]any{"backend": binding.Manager, "target": binding.Target}
+				if err := b.Stop(ctx, binding); err != nil {
+					clean = false
+					meta["error"] = err.Error()
+					if logErr := warn(projectID, "orphan session could not be stopped", meta); logErr != nil {
+						return logErr
+					}
+					continue
+				}
+				if logErr := s.logEvent(ctx, &store.EventInput{
+					Timestamp: now, Level: "warn", EventType: "orphan_session_stopped", ProjectID: projectID,
+					Message: fmt.Sprintf("stopped orphan session %s: no active run points at it", binding.Target), Metadata: meta,
+				}); logErr != nil {
+					return logErr
+				}
+			}
+		}
+	}
+	s.orphansReconciled = clean
 	return nil
 }
 
@@ -1512,6 +1791,8 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 		return s.failRun(ctx, &run, "", fmt.Errorf("create runtime dir: %w", err))
 	}
 
+	s.crashPoint(CrashAfterReserve)
+
 	workDir := run.ProjectPath
 	worktreePath := ""
 	branch := ""
@@ -1519,72 +1800,32 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	promptFile := filepath.Join(runDir, "prompt.txt")
 	outputPath := filepath.Join(runDir, "output.log")
 	exitPath := filepath.Join(runDir, "exit-code")
+	sessionName := runner.ScheduledRunName(run.ID, run.TaskID)
 	// agentSessionID is assigned by the daemon, not discovered from the
 	// Backend, so the run row links to its Session whichever Backend runs it.
-	agentSessionID := ""
+	// A repeated start keeps the id the first attempt recorded.
+	agentSessionID := run.AgentSessionID
 
+	// Everything below up to RecordRunIntent only decides what the run will do;
+	// nothing is created yet, so a failure here has nothing to clean up.
 	switch task.Type {
 	case "bash":
-		if err := os.WriteFile(commandFile, []byte(task.Command+"\n"), 0o644); err != nil {
-			return s.failRun(ctx, &run, worktreePath, fmt.Errorf("write command.txt: %w", err))
-		}
 	case "claude":
-		agentSessionID, err = runner.NewSessionID()
-		if err != nil {
-			return s.failRun(ctx, &run, worktreePath, err)
+		if agentSessionID == "" {
+			agentSessionID, err = runner.NewSessionID()
+			if err != nil {
+				return s.failRun(ctx, &run, "", err)
+			}
 		}
 		branch, err = gitx.DefaultBranch(run.ProjectPath)
 		if err != nil {
-			return s.failRun(ctx, &run, worktreePath, err)
+			return s.failRun(ctx, &run, "", err)
 		}
-		worktreePath = filepath.Join(config.WorktreesDir(run.ProjectPath), runner.ScheduledRunName(run.ID, run.TaskID))
-		if err := gitx.AddWorktree(run.ProjectPath, worktreePath, branch); err != nil {
-			return s.failRun(ctx, &run, worktreePath, err)
-		}
+		worktreePath = filepath.Join(config.WorktreesDir(run.ProjectPath), sessionName)
 		workDir = worktreePath
-		if err := s.logEvent(ctx, &store.EventInput{
-			Timestamp: s.Now(),
-			Level:     "info",
-			EventType: "worktree_created",
-			ProjectID: run.ProjectID,
-			TriggerID: run.TriggerID,
-			TaskID:    run.TaskID,
-			RunID:     &run.ID,
-			Message:   "created worktree for claude task",
-			Metadata: map[string]any{
-				"branch":        branch,
-				"worktree_path": worktreePath,
-			},
-		}); err != nil {
-			return s.failRun(ctx, &run, worktreePath, err)
-		}
-		prompt := runner.BuildPrompt(run.ProjectID, run.TriggerType, run.TriggerID, run.ResourceKey, branch, task.Prompt)
-		if err := os.WriteFile(promptFile, []byte(prompt), 0o644); err != nil {
-			return s.failRun(ctx, &run, worktreePath, fmt.Errorf("write prompt.txt: %w", err))
-		}
 	default:
-		return s.failRun(ctx, &run, worktreePath, fmt.Errorf("unsupported task type %q", task.Type))
+		return s.failRun(ctx, &run, "", fmt.Errorf("unsupported task type %q", task.Type))
 	}
-
-	// Compose the inner bash/claude command; the shared launch wrapper owns the
-	// completion contract (tee into output.log, atomic exit-code file), so exit
-	// semantics are identical across every Backend.
-	innerCmd, err := runner.InnerCommand(task.Type, agentSessionID)
-	if err != nil {
-		return s.failRun(ctx, &run, worktreePath, err)
-	}
-	launchScript, err := backend.WriteLaunchScript(&backend.LaunchSpec{
-		RunDir:     runDir,
-		WorkDir:    workDir,
-		Command:    innerCmd,
-		OutputPath: outputPath,
-		ExitPath:   exitPath,
-	})
-	if err != nil {
-		return s.failRun(ctx, &run, worktreePath, err)
-	}
-
-	sessionName := runner.ScheduledRunName(run.ID, run.TaskID)
 	// A TaskDef with no backend field uses the Host default (default_backend),
 	// which itself falls back to the registry default when unset.
 	backendName := strings.TrimSpace(task.Backend)
@@ -1593,18 +1834,110 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	}
 	b, ok := s.Backends.Get(backendName)
 	if !ok {
-		return s.failRun(ctx, &run, worktreePath, fmt.Errorf("unknown backend %q", backendName))
+		return s.failRun(ctx, &run, "", fmt.Errorf("unknown backend %q", backendName))
 	}
-	binding, startErr := b.Start(ctx, &backend.StartSpec{
-		Name:           sessionName,
-		WorkDir:        workDir,
-		LaunchScript:   launchScript,
-		RunDir:         runDir,
-		Owner:          run.ProjectID,
-		ProjectPath:    run.ProjectPath,
-		Label:          fmt.Sprintf("%s #%d", run.TaskID, run.ID),
+	owner, err := s.sessionOwner(run.ProjectID)
+	if err != nil {
+		return s.failRun(ctx, &run, "", err)
+	}
+
+	// Intent before effect: the row names the session, the paths and the
+	// worktree before any of them exists, so a crash at any later point leaves
+	// a pending row that Reap can clean up from (stop the session by name,
+	// remove the worktree) instead of an orphan no row points at.
+	if err := s.Store.RecordRunIntent(ctx, run.ID, &store.RunIntent{
+		SessionName:    sessionName,
+		RuntimeDir:     runDir,
+		OutputPath:     outputPath,
+		ExitPath:       exitPath,
+		WorktreePath:   worktreePath,
+		Branch:         branch,
+		Backend:        b.Name(),
 		AgentSessionID: agentSessionID,
-	})
+	}); err != nil {
+		return s.failRun(ctx, &run, "", err)
+	}
+	s.crashPoint(CrashAfterIntent)
+
+	// A session of this daemon already running under this run's name is this
+	// run's own earlier start (run ids are never reused), so a repeated start
+	// adopts it rather than launching the work a second time. A lookup error is
+	// not fatal: Start gives its own verdict.
+	binding, adopted, lookErr := findOwnSession(ctx, b, sessionName, owner)
+	if lookErr == nil && !adopted {
+		// Run names are not instance-scoped, so another daemon's run (a second
+		// store sharing this manager) can hold this name. Never Start over it:
+		// an adapter may clear a same-named session when its Start fails.
+		if _, taken, _ := b.Find(ctx, sessionName); taken {
+			return s.failRun(ctx, &run, "", fmt.Errorf("a session named %s already exists on backend %s and was not started by this watch instance; stop the other daemon sharing this %s server, or point it at its own", sessionName, b.Name(), b.Name()))
+		}
+	}
+	var startErr error
+	if !adopted {
+		switch task.Type {
+		case "bash":
+			if err := os.WriteFile(commandFile, []byte(task.Command+"\n"), 0o644); err != nil {
+				return s.failRun(ctx, &run, worktreePath, fmt.Errorf("write command.txt: %w", err))
+			}
+		case "claude":
+			// A worktree already at the run's path is an earlier attempt's: done.
+			if !isWorktree(worktreePath) {
+				if err := gitx.AddWorktree(run.ProjectPath, worktreePath, branch); err != nil {
+					return s.failRun(ctx, &run, worktreePath, err)
+				}
+				if err := s.logEvent(ctx, &store.EventInput{
+					Timestamp: s.Now(),
+					Level:     "info",
+					EventType: "worktree_created",
+					ProjectID: run.ProjectID,
+					TriggerID: run.TriggerID,
+					TaskID:    run.TaskID,
+					RunID:     &run.ID,
+					Message:   "created worktree for claude task",
+					Metadata: map[string]any{
+						"branch":        branch,
+						"worktree_path": worktreePath,
+					},
+				}); err != nil {
+					return s.failRun(ctx, &run, worktreePath, err)
+				}
+			}
+			s.crashPoint(CrashAfterWorktreeCreate)
+			prompt := runner.BuildPrompt(run.ProjectID, run.TriggerType, run.TriggerID, run.ResourceKey, branch, task.Prompt)
+			if err := os.WriteFile(promptFile, []byte(prompt), 0o644); err != nil {
+				return s.failRun(ctx, &run, worktreePath, fmt.Errorf("write prompt.txt: %w", err))
+			}
+		}
+
+		// Compose the inner bash/claude command; the shared launch wrapper owns the
+		// completion contract (tee into output.log, atomic exit-code file), so exit
+		// semantics are identical across every Backend.
+		innerCmd, err := runner.InnerCommand(task.Type, agentSessionID)
+		if err != nil {
+			return s.failRun(ctx, &run, worktreePath, err)
+		}
+		launchScript, err := backend.WriteLaunchScript(&backend.LaunchSpec{
+			RunDir:     runDir,
+			WorkDir:    workDir,
+			Command:    innerCmd,
+			OutputPath: outputPath,
+			ExitPath:   exitPath,
+		})
+		if err != nil {
+			return s.failRun(ctx, &run, worktreePath, err)
+		}
+
+		binding, startErr = b.Start(ctx, &backend.StartSpec{
+			Name:           sessionName,
+			WorkDir:        workDir,
+			LaunchScript:   launchScript,
+			RunDir:         runDir,
+			Owner:          owner,
+			ProjectPath:    run.ProjectPath,
+			Label:          fmt.Sprintf("%s #%d", run.TaskID, run.ID),
+			AgentSessionID: agentSessionID,
+		})
+	}
 	// ErrStartUncertain: the adapter created a run but could not confirm whether
 	// the launched command is alive. Record the Binding and keep the run running
 	// so Status and the deadline own it — never re-dispatch over a possibly live
@@ -1613,6 +1946,7 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	if startErr != nil && !uncertain {
 		return s.failRun(ctx, &run, worktreePath, startErr)
 	}
+	s.crashPoint(CrashAfterSessionStart)
 
 	// Fix the deadline when the run starts (per-TaskDef timeout, else the 2h
 	// default) so later config edits never move a live run's deadline.
@@ -1621,6 +1955,7 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 		timeout = d
 	}
 	deadline := run.StartedAt.Add(timeout)
+	s.crashPoint(CrashBeforeRowUpdate)
 	if err := s.Store.UpdateRunStarted(ctx, run.ID, &store.RunStartUpdate{
 		SessionName:    binding.Target,
 		RuntimeDir:     runDir,
@@ -1681,6 +2016,39 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	s.emitWatchTask(ctx, bus.TypeWatchTaskStarted, &run, nil, "task started", "")
 	s.annotate(ctx, &run, backend.DisplayWorking, "task started")
 	return nil
+}
+
+// The named points in startWorker where a test can stop the daemon dead, in the
+// order they are reached. They exist only for the test-only crash hook.
+const (
+	// CrashAfterReserve: the run row is reserved, nothing else exists.
+	CrashAfterReserve = "after_reserve"
+	// CrashAfterIntent: the row records the intent, no effect exists yet.
+	CrashAfterIntent = "after_intent"
+	// CrashAfterWorktreeCreate: the worktree exists, no session yet.
+	CrashAfterWorktreeCreate = "after_worktree_create"
+	// CrashAfterSessionStart: Backend.Start returned a live session.
+	CrashAfterSessionStart = "after_session_start"
+	// CrashBeforeRowUpdate: the last instruction before the row moves to running.
+	CrashBeforeRowUpdate = "before_row_update"
+)
+
+// crashPoint calls the test-only crash hook, if one is set, at a named point in
+// startWorker. Production never sets the hook, so this is a nil check.
+func (s *Service) crashPoint(name string) {
+	if s.crashHook != nil {
+		s.crashHook(name)
+	}
+}
+
+// isWorktree reports whether path already holds a git worktree checkout (a
+// linked worktree has a .git file at its root).
+func isWorktree(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(path, ".git"))
+	return err == nil
 }
 
 // failRun is the single chokepoint for a start/dispatch-time failure. It stamps

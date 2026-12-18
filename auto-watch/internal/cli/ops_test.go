@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -398,5 +399,199 @@ func TestStartUnbindableRPCAddr(t *testing.T) {
 	combined := errOut.String() + err.Error()
 	if !strings.Contains(combined, "bind RPC listener") {
 		t.Fatalf("expected bind error, got err=%v stderr=%s", err, errOut.String())
+	}
+}
+
+// TestDoctorReportsUnknownDefaultBackendLikeStart: with default_backend set to
+// an unregistered name, `auto watch doctor` fails its watch_settings check
+// naming the registered Backends and exits non-zero, and `auto watch start`
+// fails with the same message and remediation.
+func TestDoctorReportsUnknownDefaultBackendLikeStart(t *testing.T) {
+	_, home, stderr, startErr := startOnceWithDefaultBackend(t, "zellij")
+	if startErr == nil {
+		t.Fatalf("start must fail on an unknown default_backend\nstderr: %s", stderr)
+	}
+
+	// A hook address nothing listens on, so the check never meets a real daemon.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	fake := backendtest.New(0)
+	fake.NameVal = "fake"
+	var out, errOut bytes.Buffer
+	application := app.New(&out, &errOut)
+	application.CWD = t.TempDir()
+	application.Backends = backend.NewRegistry(&backend.Tmux{}, fake)
+	rootCmd := cli.NewRootCmd(application)
+	rootCmd.SetArgs([]string{"doctor", "--json", "--hook-addr", hookAddr})
+	doctorErr := rootCmd.ExecuteContext(context.Background())
+	var exitErr *cli.ExitError
+	if !errors.As(doctorErr, &exitErr) || exitErr.Code == 0 {
+		t.Fatalf("doctor must exit non-zero, got err=%v\nstdout: %s", doctorErr, out.String())
+	}
+
+	var report struct {
+		Status string              `json:"status"`
+		Checks []model.DoctorCheck `json:"checks"`
+		Stats  map[string]any      `json:"stats"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("doctor --json stdout is not JSON: %v\n%s", err, out.String())
+	}
+	if report.Status != "fail" || report.Stats == nil {
+		t.Fatalf("want status fail with a stats object, got status=%q stats=%v", report.Status, report.Stats)
+	}
+	var settings *model.DoctorCheck
+	for i := range report.Checks {
+		if report.Checks[i].Name == "watch_settings" {
+			settings = &report.Checks[i]
+		}
+	}
+	if settings == nil || settings.Status != "fail" {
+		t.Fatalf("want a failing watch_settings check, got %+v", report.Checks)
+	}
+	if !strings.Contains(settings.Message, "registered backends: fake, tmux") {
+		t.Errorf("check must name the registered Backends, got: %s", settings.Message)
+	}
+	if !strings.Contains(settings.Message, "unknown_backend ($.default_backend): ") {
+		t.Errorf("error path must read $.default_backend, got: %s", settings.Message)
+	}
+	if !strings.Contains(settings.Remediation, filepath.Join(home, ".auto", "watch", "settings.json")) {
+		t.Errorf("remediation must name the file to fix, got: %s", settings.Remediation)
+	}
+	if want := settings.Message + "\n" + settings.Remediation; startErr.Error() != want {
+		t.Errorf("start and doctor disagree:\nstart:  %s\ndoctor: %s", startErr.Error(), want)
+	}
+}
+
+// TestStartOnceWritesHeartbeat: a once-tick records the heartbeat like every
+// loop tick, so `auto watch health` does not call it stale afterwards.
+func TestStartOnceWritesHeartbeat(t *testing.T) {
+	_, home, stderr, err := startOnceWithDefaultBackend(t, "fake")
+	if err != nil {
+		t.Fatalf("start --once: %v\nstderr: %s", err, stderr)
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".auto", "watch", "heartbeat.json"))
+	if err != nil {
+		t.Fatalf("start --once left no heartbeat: %v", err)
+	}
+	var hb struct {
+		PID          int        `json:"pid"`
+		LastOKTickAt *time.Time `json:"last_ok_tick_at"`
+		LastError    string     `json:"last_error"`
+	}
+	if err := json.Unmarshal(data, &hb); err != nil {
+		t.Fatalf("parse heartbeat: %v\n%s", err, data)
+	}
+	if hb.LastOKTickAt == nil || time.Since(*hb.LastOKTickAt) > time.Minute || hb.LastError != "" || hb.PID != os.Getpid() {
+		t.Fatalf("want a fresh successful heartbeat from this process, got: %s", data)
+	}
+}
+
+// TestStartAndDoctorAgreeOnBrokenInstanceID: a store instance id file that is
+// malformed or unreadable stops `auto watch start` before any run starts, is
+// never replaced by a silently new id, and is reported by `auto watch doctor`
+// as a failing instance_id check carrying the same message.
+func TestStartAndDoctorAgreeOnBrokenInstanceID(t *testing.T) {
+	// A first start generates the id.
+	_, home, stderr, err := startOnceWithDefaultBackend(t, "fake")
+	if err != nil {
+		t.Fatalf("first start failed: %v\nstderr: %s", err, stderr)
+	}
+	dbPath, err := watchconfig.DBPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFile := store.InstanceIDPath(dbPath)
+	if !strings.HasPrefix(idFile, filepath.Join(home, ".auto", "watch")) {
+		t.Fatalf("instance id file %s is not in the watch dir", idFile)
+	}
+	original, err := os.ReadFile(idFile)
+	if err != nil || len(strings.TrimSpace(string(original))) != 16 {
+		t.Fatalf("first start left no instance id (%q, err=%v)", original, err)
+	}
+
+	breakages := map[string]func(t *testing.T){
+		"malformed": func(t *testing.T) {
+			writeTestFile(t, idFile, "not-an-id\n")
+		},
+		"unreadable": func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("root reads any file")
+			}
+			writeTestFile(t, idFile, string(original))
+			if err := os.Chmod(idFile, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(idFile, 0o644) })
+		},
+	}
+	for name, breakIt := range breakages {
+		t.Run(name, func(t *testing.T) {
+			breakIt(t)
+			before, _ := os.Stat(idFile)
+
+			fake := backendtest.New(0)
+			fake.NameVal = "fake"
+			var out, errOut bytes.Buffer
+			application := app.New(&out, &errOut)
+			application.CWD = t.TempDir()
+			application.Backends = backend.NewRegistry(&backend.Tmux{}, fake)
+			rootCmd := cli.NewRootCmd(application)
+			rootCmd.SetArgs([]string{"start", "--once"})
+			startErr := rootCmd.ExecuteContext(context.Background())
+			var exitErr *cli.ExitError
+			if !errors.As(startErr, &exitErr) || exitErr.Code == 0 {
+				t.Fatalf("start must exit non-zero on a %s instance id, got %v", name, startErr)
+			}
+			if !strings.Contains(startErr.Error(), idFile) {
+				t.Errorf("start error must name the file, got: %s", startErr)
+			}
+			if fake.StartCount() != 0 {
+				t.Fatalf("no run may start, got %d", fake.StartCount())
+			}
+			after, statErr := os.Stat(idFile)
+			if statErr != nil || !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
+				t.Fatalf("the instance id file was rewritten (stat err=%v)", statErr)
+			}
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			hookAddr := ln.Addr().String()
+			_ = ln.Close()
+			out.Reset()
+			doctorCmd := cli.NewRootCmd(application)
+			doctorCmd.SetArgs([]string{"doctor", "--json", "--hook-addr", hookAddr})
+			if doctorErr := doctorCmd.ExecuteContext(context.Background()); !errors.As(doctorErr, &exitErr) || exitErr.Code == 0 {
+				t.Fatalf("doctor must exit non-zero, got %v\nstdout: %s", doctorErr, out.String())
+			}
+			var report struct {
+				Checks []model.DoctorCheck `json:"checks"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+				t.Fatalf("doctor --json stdout is not JSON: %v\n%s", err, out.String())
+			}
+			var check *model.DoctorCheck
+			for i := range report.Checks {
+				if report.Checks[i].Name == "instance_id" {
+					check = &report.Checks[i]
+				}
+			}
+			if check == nil || check.Status != "fail" {
+				t.Fatalf("want a failing instance_id check, got %+v", report.Checks)
+			}
+			if check.Message != startErr.Error() {
+				t.Errorf("start and doctor disagree:\nstart:  %s\ndoctor: %s", startErr, check.Message)
+			}
+			if !strings.Contains(check.Remediation, idFile) {
+				t.Errorf("remediation must name the file, got: %s", check.Remediation)
+			}
+		})
 	}
 }

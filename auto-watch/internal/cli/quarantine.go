@@ -110,21 +110,6 @@ func quarantineIssues(ctx context.Context, db *store.Store) ([]model.HealthIssue
 	return issues, nil
 }
 
-// loadQuarantineAfter reads quarantine_after_failures from the global watch
-// settings. Zero means "not set" (the daemon default applies).
-func loadQuarantineAfter() (int, error) {
-	settings, err := config.LoadSettings()
-	if err != nil {
-		return 0, fmt.Errorf("load global watch settings: %w; fix or remove the file", err)
-	}
-	if settings.QuarantineAfterFailures < 0 {
-		path, _ := config.SettingsPath()
-		return 0, fmt.Errorf("global watch settings are invalid: quarantine_after_failures is %d; set it to 1 or more in %s, or remove it to use the default of %d",
-			settings.QuarantineAfterFailures, path, daemon.DefaultQuarantineAfter)
-	}
-	return settings.QuarantineAfterFailures, nil
-}
-
 func newTaskUnquarantineCmd(application *app.App) *cobra.Command {
 	var textOutput bool
 	cmd := &cobra.Command{
