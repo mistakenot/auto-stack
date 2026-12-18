@@ -929,6 +929,8 @@ func TestHerdrTargetRoundTrip(t *testing.T) {
 	for _, in := range []herdrTarget{
 		{Workspace: "w27", Tab: "w27:t1", Pane: "w27:p1", Terminal: "term_662eaf7d431fa3d", Owner: "auto-stack", Name: "autowatch-run-12--nightly"},
 		{Workspace: "w1", Tab: "w1:t2", Pane: "w1:p2", Terminal: "term_2", Owner: "odd, owner=x:y", Name: "name with, =:% chars"},
+		// The Owner auto-watch passes: <project id>@<instance id>.
+		{Workspace: "w3", Tab: "w3:t1", Pane: "w3:p1", Terminal: "term_3", Owner: "auto-stack@0123456789abcdef", Name: "autowatch-run-7--review"},
 		{Workspace: "w1", Tab: "w1:t2", Pane: "w1:p2", Terminal: "term_2", Name: "no-owner"},
 	} {
 		got, err := parseHerdrTarget(in.encode())

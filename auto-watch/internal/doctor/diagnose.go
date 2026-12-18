@@ -91,7 +91,7 @@ func Diagnose(ctx context.Context, opts *Options) Report {
 	if db != nil {
 		defer func() { _ = db.Close() }()
 	}
-	checks = append(checks, checkWatchDir(), storeCheck,
+	checks = append(checks, checkWatchDir(), storeCheck, checkInstanceID(),
 		checkHookAddr(ctx, firstNonEmpty(o.HookAddr, unit.flag("--hook-addr"), DefaultHookAddr), lockHeld),
 		checkRPCAddr(ctx, firstNonEmpty(o.RPCAddr, unit.flag("--rpc-addr")), lockHeld),
 		checkDaemonService(ctx, o.Runner, o.LookPath, unit),
@@ -166,6 +166,33 @@ func checkWatchDir() model.DoctorCheck {
 		return model.DoctorCheck{Name: name, Status: "fail", Message: existing + " is not writable: " + err.Error(), Remediation: "make " + existing + " writable by the user that runs the daemon"}
 	}
 	return model.DoctorCheck{Name: name, Status: "ok", Message: dir}
+}
+
+// checkInstanceID fails when `auto watch start` would exit on the store's
+// instance id: the sidecar file beside the store exists but cannot be read or
+// is malformed. It judges the file with the same store.ReadInstanceID call the
+// start uses and creates nothing; a file that does not exist yet is ok (the
+// start generates it, and watch_dir covers whether it can be written).
+func checkInstanceID() model.DoctorCheck {
+	const name = "instance_id"
+	path, err := config.DBPath()
+	if err != nil {
+		return model.DoctorCheck{Name: name, Status: "fail", Message: "cannot resolve the store path: " + err.Error(), Remediation: "set HOME to the daemon user's home directory"}
+	}
+	file := store.InstanceIDPath(path)
+	id, ok, err := store.ReadInstanceID(path)
+	if err != nil {
+		return model.DoctorCheck{
+			Name:        name,
+			Status:      "fail",
+			Message:     err.Error(),
+			Remediation: "restore " + file + " or make it readable; deleting it makes auto watch start generate a new id, after which sessions started under the old id are left running and untracked",
+		}
+	}
+	if !ok {
+		return model.DoctorCheck{Name: name, Status: "ok", Message: "not generated yet; auto watch start creates " + file}
+	}
+	return model.DoctorCheck{Name: name, Status: "ok", Message: id + " (" + file + ")"}
 }
 
 // openStoreReadOnly opens the store without creating, migrating or writing it,

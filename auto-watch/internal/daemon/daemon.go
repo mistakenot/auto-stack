@@ -744,8 +744,8 @@ func findOwnSession(ctx context.Context, b backend.Backend, name, owner string) 
 // session left by a previous daemon life (a crash mid-start, a failed store
 // write) does not run on unseen.
 //
-// A session is claimed by a running run through its recorded Binding, and by a
-// pending run through Backend.Find on its name, so a pending run's session is
+// A session is claimed by a running run through its recorded Binding, and by
+// every active run through Backend.Find on its name, so a pending run's session is
 // left to Reap's pending branch. Projects are the registered ones plus every
 // Project a stored run names. It holds dispatchMu, so no start is in flight
 // while it looks. A Backend that cannot be listed, or a session that cannot be
@@ -797,13 +797,15 @@ func (s *Service) ReconcileOrphans(ctx context.Context) error {
 		run := &runs[i]
 		owners[run.ProjectID] = struct{}{}
 		switch run.State {
-		case model.RunRunning:
-			claimed[claim{run.Backend, run.BackendTarget}] = struct{}{}
-		case model.RunPending:
-			name := run.SessionName
-			if name == "" {
-				name = runner.ScheduledRunName(run.ID, run.TaskID)
+		case model.RunRunning, model.RunPending:
+			if run.State == model.RunRunning {
+				claimed[claim{run.Backend, run.BackendTarget}] = struct{}{}
 			}
+			// Every active run also claims the session held under its name. For
+			// a pending run that is the only link; for a running run it covers a
+			// manager whose Target for the same run can change after Start (a
+			// herdr pane moved to another tab), which must not look like an orphan.
+			name := runner.ScheduledRunName(run.ID, run.TaskID)
 			backendName := run.Backend
 			if backendName == "" {
 				backendName = s.defaultBackend
@@ -817,7 +819,7 @@ func (s *Service) ReconcileOrphans(ctx context.Context) error {
 			if err != nil {
 				// Unknown whether this pending run holds a session: stop nothing
 				// this pass rather than risk ending it; the next tick retries.
-				return warn(run.ProjectID, "orphan reconcile could not look up a pending run's session", map[string]any{"backend": b.Name(), "run_id": run.ID, "error": err.Error()})
+				return warn(run.ProjectID, "orphan reconcile could not look up an active run's session", map[string]any{"backend": b.Name(), "run_id": run.ID, "error": err.Error()})
 			}
 			if found {
 				claimed[claim{binding.Manager, binding.Target}] = struct{}{}

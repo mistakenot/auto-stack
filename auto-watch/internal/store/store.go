@@ -106,6 +106,28 @@ func InstanceIDPath(dbPath string) string {
 	return dbPath + ".instance-id"
 }
 
+// ReadInstanceID reads the instance id of the store at dbPath without creating
+// it. The bool is false, with a nil error, when no id has been generated yet. A
+// file that exists but cannot be read, or does not hold a well-formed id, is an
+// error naming the fix: it is never replaced by a new id, because sessions
+// already running carry the old one. `auto watch start` and `auto watch doctor`
+// both judge the file through this one function.
+func ReadInstanceID(dbPath string) (string, bool, error) {
+	path := InstanceIDPath(dbPath)
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("cannot read the watch instance id file %s: %w; make it readable by the user that runs the daemon", path, err)
+	}
+	id := strings.TrimSpace(string(data))
+	if !instanceIDPattern.MatchString(id) {
+		return "", false, fmt.Errorf("the watch instance id file %s is malformed (want 16 hex characters); restore it, or delete it so auto watch start generates a new id (sessions started under the old id are then left running, untracked)", path)
+	}
+	return id, true, nil
+}
+
 // InstanceID returns this store's stable instance id, generating and persisting
 // it on first use. It is what tells one daemon's Backend sessions from those of
 // another daemon that has a different store but knows the same Project. The id
@@ -118,33 +140,26 @@ func (s *Store) InstanceID() (string, error) {
 	if s.instanceID != "" {
 		return s.instanceID, nil
 	}
-	path := InstanceIDPath(s.path)
-	read := func() (string, error) {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return "", err
-		}
-		id := strings.TrimSpace(string(data))
-		if !instanceIDPattern.MatchString(id) {
-			return "", fmt.Errorf("instance id file %s is malformed; delete it and restart the daemon to generate a new one", path)
-		}
-		return id, nil
+	if s.path == "" {
+		return "", errors.New("this store was opened read-only and has no instance id of its own; use ReadInstanceID")
 	}
-	id, err := read()
-	if err == nil {
+	path := InstanceIDPath(s.path)
+	id, ok, err := ReadInstanceID(s.path)
+	if err != nil {
+		return "", err
+	}
+	if ok {
 		s.instanceID = id
 		return id, nil
-	}
-	if !os.IsNotExist(err) {
-		return "", err
 	}
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("generate instance id: %w", err)
 	}
+	cannotCreate := "cannot create the watch instance id file " + path + ": %w; make " + filepath.Dir(path) + " writable by the user that runs the daemon"
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".instance-id-*")
 	if err != nil {
-		return "", fmt.Errorf("write instance id: %w", err)
+		return "", fmt.Errorf(cannotCreate, err)
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 	_, werr := tmp.WriteString(hex.EncodeToString(raw[:]) + "\n")
@@ -152,16 +167,19 @@ func (s *Store) InstanceID() (string, error) {
 		werr = cerr
 	}
 	if werr != nil {
-		return "", fmt.Errorf("write instance id: %w", werr)
+		return "", fmt.Errorf(cannotCreate, werr)
 	}
 	// Link fails if another process got there first; either way the file at
 	// path is now the one id everybody reads.
 	if err := os.Link(tmp.Name(), path); err != nil && !os.IsExist(err) {
-		return "", fmt.Errorf("write instance id: %w", err)
+		return "", fmt.Errorf(cannotCreate, err)
 	}
-	id, err = read()
+	id, ok, err = ReadInstanceID(s.path)
 	if err != nil {
 		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf(cannotCreate, os.ErrNotExist)
 	}
 	s.instanceID = id
 	return id, nil

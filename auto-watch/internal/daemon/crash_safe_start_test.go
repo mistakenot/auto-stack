@@ -377,6 +377,41 @@ func TestReconcileOrphansStopsUnownedSessions(t *testing.T) {
 	}
 }
 
+// movedTargetBackend is a Backend whose Target for a live run differs between
+// Start and a later Find/List, as herdr's does when a run's pane is moved.
+type movedTargetBackend struct{ *backendtest.Fake }
+
+func (m movedTargetBackend) Start(ctx context.Context, spec *backend.StartSpec) (backend.Binding, error) {
+	b, err := m.Fake.Start(ctx, spec)
+	b.Target = "before-move:" + b.Target
+	return b, err
+}
+
+// TestReconcileKeepsRunningRunWhoseTargetChanged: a running run also claims the
+// session held under its name, so a session whose Target no longer equals the
+// recorded Binding is not taken for an orphan and stopped.
+func TestReconcileKeepsRunningRunWhoseTargetChanged(t *testing.T) {
+	db := newTestStore(t)
+	ctx := context.Background()
+	clk := newClock()
+	fake := &backendtest.Fake{}
+	registry := backend.NewRegistry(movedTargetBackend{fake})
+	runID := dispatchBash(t, daemon.New(db, registry, nil, clk.now, nil), t.TempDir(), clk, model.TaskDef{Type: "bash", Command: "sleep 300"})
+	if got := getRun(t, db, runID).BackendTarget; !strings.HasPrefix(got, "before-move:") {
+		t.Fatalf("recorded target = %q, test needs it to differ from the held one", got)
+	}
+
+	if err := daemon.New(db, registry, nil, clk.now, nil).ReconcileOrphans(ctx); err != nil {
+		t.Fatalf("ReconcileOrphans: %v", err)
+	}
+	if fake.StopCount() != 0 {
+		t.Fatalf("reconcile stopped a running run's session")
+	}
+	if held, _ := fake.List(ctx, ownerOf(t, db, "demo")); len(held) != 1 {
+		t.Fatalf("held = %v, want the running run's session", held)
+	}
+}
+
 // TestReconcileLeavesAnotherDaemonsSessionsAlone: two daemons with two stores
 // know the same Project id and share one Backend. The second's startup
 // reconcile and pending reap stop nothing of the first's, even though its own
