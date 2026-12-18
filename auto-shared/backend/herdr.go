@@ -38,11 +38,17 @@ const herdrTagPrefix = "autowatch"
 // open Space, or a Space of its own when the Project has none. The launch
 // script is then typed into the pane with `herdr pane run`.
 //
-// Ownership is recorded on the pane itself: Start sets the pane's label to a
-// tag carrying the run name and owner, and Status, Stop and Annotate act on a
-// pane only while it still carries the tag of the Binding they were given. So
-// the adapter never closes or reports on a Space, tab or pane it did not
-// create, even if herdr hands a pane id to something else.
+// A run is identified by the terminal id herdr gave its pane, which nothing
+// can change. Status, Stop and Annotate act on a pane only while it still has
+// the terminal id of the Binding they were given, so the adapter never closes
+// or reports on a pane it did not create, even if herdr hands the pane id to
+// something else. Stop only ever closes the run's own tab; herdr closes a
+// Space when its last tab closes, so a Space the run was given goes away with
+// it unless something else has moved in.
+//
+// Start also sets the pane's label to a tag carrying the run name and owner.
+// The tag is only how Find and List discover runs: a person who renames the
+// pane hides the run from them but does not change what Status reports.
 //
 // The adapter never starts or stops a herdr server and never removes a git
 // worktree. It talks to whichever server the process environment selects (the
@@ -69,38 +75,36 @@ func (h *Herdr) timeout() time.Duration {
 func (h *Herdr) Name() string { return "herdr" }
 
 // herdrTarget is what a herdr Binding.Target encodes: the ids herdr assigned,
-// whether the run owns its whole Space (or only a tab in the Project's Space),
-// and the run name and owner that make up the pane's ownership tag.
+// the terminal id that identifies the run's pane, and the run name and owner
+// that make up the pane's discovery tag.
 type herdrTarget struct {
 	Workspace string
 	Tab       string
 	Pane      string
-	OwnsSpace bool
+	Terminal  string
 	Owner     string
 	Name      string
-}
-
-func herdrOwns(ownsSpace bool) string {
-	if ownsSpace {
-		return "space"
-	}
-	return "tab"
 }
 
 // encode renders the target as an opaque Binding.Target string. Owner and name
 // are query-escaped, so the comma-separated fields cannot be confused.
 func (t herdrTarget) encode() string {
-	return fmt.Sprintf("ws=%s,tab=%s,pane=%s,owns=%s,owner=%s,name=%s",
-		t.Workspace, t.Tab, t.Pane, herdrOwns(t.OwnsSpace), url.QueryEscape(t.Owner), url.QueryEscape(t.Name))
+	return fmt.Sprintf("ws=%s,tab=%s,pane=%s,term=%s,owner=%s,name=%s",
+		t.Workspace, t.Tab, t.Pane, t.Terminal, url.QueryEscape(t.Owner), url.QueryEscape(t.Name))
 }
 
-// tag is the pane label that marks the pane as this run's.
+// tag is the pane label Find and List discover the run by.
 func (t herdrTarget) tag() string {
-	return strings.Join([]string{herdrTagPrefix, herdrOwns(t.OwnsSpace), url.QueryEscape(t.Owner), url.QueryEscape(t.Name)}, ":")
+	return strings.Join([]string{herdrTagPrefix, url.QueryEscape(t.Owner), url.QueryEscape(t.Name)}, ":")
 }
 
 func (t herdrTarget) binding(manager string) Binding {
 	return Binding{Manager: manager, Target: t.encode()}
+}
+
+// valid reports whether every id is usable and the run is named.
+func (t herdrTarget) valid() bool {
+	return validHerdrID(t.Workspace) && validHerdrID(t.Tab) && validHerdrID(t.Pane) && validHerdrID(t.Terminal) && t.Name != ""
 }
 
 // validHerdrID reports whether a herdr id can be carried in a Target.
@@ -109,55 +113,46 @@ func validHerdrID(id string) bool {
 }
 
 func parseHerdrTarget(target string) (herdrTarget, error) {
-	var t herdrTarget
+	bad := fmt.Errorf("malformed herdr binding target %q", target)
 	fields := map[string]string{}
 	for part := range strings.SplitSeq(target, ",") {
 		k, v, ok := strings.Cut(part, "=")
 		if !ok {
-			return t, fmt.Errorf("malformed herdr binding target %q", target)
+			return herdrTarget{}, bad
 		}
 		fields[k] = v
 	}
-	t.Workspace, t.Tab, t.Pane = fields["ws"], fields["tab"], fields["pane"]
-	switch fields["owns"] {
-	case "space":
-		t.OwnsSpace = true
-	case "tab":
-	default:
-		return t, fmt.Errorf("malformed herdr binding target %q", target)
-	}
+	t := herdrTarget{Workspace: fields["ws"], Tab: fields["tab"], Pane: fields["pane"], Terminal: fields["term"]}
 	var err error
 	if t.Owner, err = url.QueryUnescape(fields["owner"]); err != nil {
-		return t, fmt.Errorf("malformed herdr binding target %q", target)
+		return herdrTarget{}, bad
 	}
 	if t.Name, err = url.QueryUnescape(fields["name"]); err != nil {
-		return t, fmt.Errorf("malformed herdr binding target %q", target)
+		return herdrTarget{}, bad
 	}
-	if !validHerdrID(t.Workspace) || !validHerdrID(t.Tab) || !validHerdrID(t.Pane) || t.Name == "" {
-		return t, fmt.Errorf("malformed herdr binding target %q", target)
+	if !t.valid() {
+		return herdrTarget{}, bad
 	}
 	return t, nil
 }
 
-// targetFromPane rebuilds a run's target from a pane carrying an ownership
-// tag. The bool is false for any pane this adapter did not tag.
+// targetFromPane rebuilds a run's target from a pane carrying a discovery tag.
+// The bool is false for any pane this adapter did not tag.
 func targetFromPane(p *herdrPane) (herdrTarget, bool) {
 	parts := strings.Split(p.Label, ":")
-	if len(parts) != 4 || parts[0] != herdrTagPrefix || (parts[1] != "space" && parts[1] != "tab") {
+	if len(parts) != 3 || parts[0] != herdrTagPrefix {
 		return herdrTarget{}, false
 	}
-	owner, err1 := url.QueryUnescape(parts[2])
-	name, err2 := url.QueryUnescape(parts[3])
-	if err1 != nil || err2 != nil || name == "" {
+	owner, err1 := url.QueryUnescape(parts[1])
+	name, err2 := url.QueryUnescape(parts[2])
+	if err1 != nil || err2 != nil {
 		return herdrTarget{}, false
 	}
-	if !validHerdrID(p.WorkspaceID) || !validHerdrID(p.TabID) || !validHerdrID(p.PaneID) {
-		return herdrTarget{}, false
+	t := herdrTarget{
+		Workspace: p.WorkspaceID, Tab: p.TabID, Pane: p.PaneID, Terminal: p.TerminalID,
+		Owner: owner, Name: name,
 	}
-	return herdrTarget{
-		Workspace: p.WorkspaceID, Tab: p.TabID, Pane: p.PaneID,
-		OwnsSpace: parts[1] == "space", Owner: owner, Name: name,
-	}, true
+	return t, t.valid()
 }
 
 // Start creates the run's pane, tags it, and types the launch script into it.
@@ -181,19 +176,21 @@ func (h *Herdr) Start(ctx context.Context, spec *StartSpec) (Binding, error) {
 	sctx, cancel := context.WithTimeout(ctx, h.timeout())
 	defer cancel()
 
-	created, ownsSpace, err := h.createPane(sctx, spec)
+	created, err := h.createPane(sctx, spec)
 	if err != nil {
 		return Binding{}, fmt.Errorf("start herdr run %s: %w", spec.Name, herdrHint(err))
 	}
 	target := herdrTarget{
-		Workspace: created.WorkspaceID, Tab: created.TabID, Pane: created.PaneID,
-		OwnsSpace: ownsSpace, Owner: spec.Owner, Name: spec.Name,
+		Workspace: created.WorkspaceID, Tab: created.TabID, Pane: created.PaneID, Terminal: created.TerminalID,
+		Owner: spec.Owner, Name: spec.Name,
 	}
-	if !validHerdrID(target.Workspace) || !validHerdrID(target.Tab) || !validHerdrID(target.Pane) {
-		// Without usable ids nothing can be addressed, so nothing can be
-		// cleaned up either; no command was launched.
-		return Binding{}, fmt.Errorf("start herdr run %s: herdr returned unusable ids (workspace %q, tab %q, pane %q); check `herdr status` is >= %s",
-			spec.Name, target.Workspace, target.Tab, target.Pane, HerdrMinVersion)
+	if !target.valid() {
+		// No command was launched. Close the new tab if herdr named one.
+		if validHerdrID(target.Tab) {
+			_ = h.closeTab(context.WithoutCancel(ctx), target.Tab)
+		}
+		return Binding{}, fmt.Errorf("start herdr run %s: herdr returned unusable ids (workspace %q, tab %q, pane %q, terminal %q); check `herdr status` is >= %s",
+			spec.Name, target.Workspace, target.Tab, target.Pane, target.Terminal, HerdrMinVersion)
 	}
 
 	launched := false
@@ -206,52 +203,54 @@ func (h *Herdr) Start(ctx context.Context, spec *StartSpec) (Binding, error) {
 		return target.binding(h.Name()), nil
 	}
 	startErr = fmt.Errorf("start herdr run %s: %w", spec.Name, herdrHint(startErr))
-	// Close what was just created, with a fresh budget. The ids came from
-	// herdr's own answer to this Start, so this cannot touch anyone else's.
-	if closeErr := h.closeTarget(context.WithoutCancel(ctx), target); closeErr != nil && launched {
+	// Close the tab that was just created, with a fresh budget. Its id came
+	// from herdr's own answer to this Start, so this cannot touch anyone
+	// else's.
+	if closeErr := h.closeTab(context.WithoutCancel(ctx), target.Tab); closeErr != nil && launched {
 		// The script may have been typed and its pane may still be live.
 		return target.binding(h.Name()), fmt.Errorf("%w: %w", ErrStartUncertain, startErr)
 	}
 	return Binding{}, startErr
 }
 
-// createPane makes the pane a run executes in and reports whether the run
-// owns the whole Space.
-func (h *Herdr) createPane(ctx context.Context, spec *StartSpec) (herdrCreated, bool, error) {
+// createPane makes the pane a run executes in.
+func (h *Herdr) createPane(ctx context.Context, spec *StartSpec) (herdrCreated, error) {
 	project := spec.ProjectPath
 	if project == "" {
 		project = spec.WorkDir
 	}
 	if spec.WorkDir != "" && filepath.Clean(spec.WorkDir) != filepath.Clean(project) {
 		// A worktree of the Project: its own Space, nested under the Project.
-		created, err := h.cliWorktreeOpen(ctx, project, spec.WorkDir, spec.Name)
-		return created, true, err
+		return h.cliWorktreeOpen(ctx, project, spec.WorkDir, spec.Name)
 	}
-	// The Project's primary checkout: a tab in the Project's open Space.
+	// The Project's primary checkout: a tab in the Project's open Space. That
+	// Space may be one an earlier run was given (herdr reports any Space
+	// opened at the checkout as the Project's), which is why Stop never
+	// closes a Space.
 	source, err := h.cliWorktreeSource(ctx, project)
 	var herr *herdrError
 	if err != nil && (!errors.As(err, &herr) || herr.Code == herdrServerNotRunning) {
 		// herdr did not answer (missing, hung, no server): fail rather than
 		// guess. A herdr that answered with any other error code has no Space
 		// for this path (for example it is not a git work tree).
-		return herdrCreated{}, false, err
+		return herdrCreated{}, err
 	}
 	if err == nil && source != "" {
 		created, err := h.cliTabCreate(ctx, source, project, spec.Name)
 		if err == nil || !errors.As(err, &herr) || herr.Code != herdrWorkspaceNotFound {
-			return created, false, err
+			return created, err
 		}
 		// The Space closed between the two calls: fall through.
 	}
-	created, err := h.cliWorkspaceCreate(ctx, project, spec.Name)
-	return created, true, err
+	return h.cliWorkspaceCreate(ctx, project, spec.Name)
 }
 
 // Status reports the run's liveness: the exit-code file first, then whether
-// herdr still holds the run's pane. A missing pane, a pane that is no longer
-// this run's, and a stopped server (which has no panes) are all lost. Any
-// other failed query is returned as an error, which callers treat as "leave
-// the run alone".
+// herdr still holds the run's pane. A missing pane and a stopped server (which
+// has no panes) are lost. A pane id that now names a different terminal is
+// returned as an error, as is any other failed query: callers treat an error
+// as "leave the run alone", so the run is neither failed as lost nor
+// dispatched again, and its deadline decides.
 //
 // The pane's interactive shell outlives the launch script, so a pane that is
 // still there with no exit recorded is reported running: herdr cannot tell a
@@ -286,24 +285,30 @@ func (h *Herdr) Status(ctx context.Context, binding Binding, runDir string) (Sta
 	return Status{State: StatusLost}, nil
 }
 
-// Stop closes the run's Space when the run owns it, otherwise its tab. A run
-// that is already gone, or whose pane is no longer this run's, is a clean
-// no-op. It never removes the git worktree and never stops a herdr server.
+// Stop closes the run's tab, and nothing else. herdr closes a Space when its
+// last tab closes, so a Space that holds only this run goes with it, while a
+// Space that another run or a person also has a tab in stays. A run that is
+// already gone is a clean no-op, and so is one whose pane id now names a
+// different terminal: there is nothing of this run left that Stop could
+// address, and it must not close what it did not create. Stop never removes
+// the git worktree and never stops a herdr server.
 func (h *Herdr) Stop(ctx context.Context, binding Binding) error {
 	target, err := parseHerdrTarget(binding.Target)
 	if err != nil {
 		return err
 	}
 	pane, held, err := h.heldPane(ctx, target)
+	if errors.Is(err, errHerdrNotOurPane) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("stop herdr run %s: %w", target.Name, err)
 	}
 	if !held {
 		return nil
 	}
-	// Close by the ids herdr reports for the tagged pane right now.
-	live, _ := targetFromPane(&pane)
-	if err := h.closeTarget(ctx, live); err != nil {
+	// Close by the tab herdr reports for the run's pane right now.
+	if err := h.closeTab(ctx, pane.TabID); err != nil {
 		return fmt.Errorf("stop herdr run %s: %w", target.Name, err)
 	}
 	return nil
@@ -387,8 +392,13 @@ func (h *Herdr) Annotate(ctx context.Context, binding Binding, state DisplayStat
 	return nil
 }
 
-// heldPane fetches the run's pane and reports whether herdr still holds it as
-// this run's: present and still carrying the run's ownership tag.
+// errHerdrNotOurPane means herdr holds a pane under the Binding's pane id but
+// it is not the terminal the run was started in.
+var errHerdrNotOurPane = errors.New("herdr pane is not the one this run was started in")
+
+// heldPane fetches the run's pane. It reports false when the pane is gone
+// (closed, or no server), and errHerdrNotOurPane when the pane id now names a
+// different terminal. The pane's label plays no part: a person may rename it.
 func (h *Herdr) heldPane(ctx context.Context, target herdrTarget) (herdrPane, bool, error) {
 	pane, err := h.cliPaneGet(ctx, target.Pane)
 	if err != nil {
@@ -397,8 +407,9 @@ func (h *Herdr) heldPane(ctx context.Context, target herdrTarget) (herdrPane, bo
 		}
 		return herdrPane{}, false, err
 	}
-	if pane.Label != target.tag() {
-		return herdrPane{}, false, nil
+	if pane.TerminalID != target.Terminal {
+		return herdrPane{}, false, fmt.Errorf("%w: pane %s has terminal %q, the run %s was started in %q",
+			errHerdrNotOurPane, target.Pane, pane.TerminalID, target.Name, target.Terminal)
 	}
 	return pane, true, nil
 }
@@ -422,19 +433,12 @@ func (h *Herdr) tagged(ctx context.Context) ([]herdrTarget, error) {
 	return out, nil
 }
 
-// closeTarget closes the run's Space or tab under a fresh timeout. Already
-// closed is success.
-func (h *Herdr) closeTarget(ctx context.Context, target herdrTarget) error {
-	var err error
-	if target.OwnsSpace {
-		err = h.cliWorkspaceClose(ctx, target.Workspace)
-	} else {
-		err = h.cliTabClose(ctx, target.Tab)
+// closeTab closes one tab. Already closed is success.
+func (h *Herdr) closeTab(ctx context.Context, tabID string) error {
+	if err := h.cliTabClose(ctx, tabID); err != nil && !herdrGone(err) {
+		return err
 	}
-	if err != nil && herdrGone(err) {
-		return nil
-	}
-	return err
+	return nil
 }
 
 // shellQuote single-quotes s for the pane's interactive shell.
@@ -494,7 +498,10 @@ type herdrPane struct {
 	PaneID      string `json:"pane_id"`
 	TabID       string `json:"tab_id"`
 	WorkspaceID string `json:"workspace_id"`
-	Label       string `json:"label"`
+	// TerminalID is herdr's id for the pane's terminal. It does not change
+	// for the life of the pane and is not reused, unlike the pane id.
+	TerminalID string `json:"terminal_id"`
+	Label      string `json:"label"`
 }
 
 // herdrCreated is the ids of a freshly created Space or tab and its root pane.
@@ -502,6 +509,7 @@ type herdrCreated struct {
 	WorkspaceID string
 	TabID       string
 	PaneID      string
+	TerminalID  string
 }
 
 // herdrResult is the union of the result fields the adapter reads.
@@ -522,7 +530,7 @@ type herdrResult struct {
 }
 
 func (r *herdrResult) created() herdrCreated {
-	c := herdrCreated{WorkspaceID: r.Workspace.WorkspaceID, TabID: r.Tab.TabID, PaneID: r.RootPane.PaneID}
+	c := herdrCreated{WorkspaceID: r.Workspace.WorkspaceID, TabID: r.Tab.TabID, PaneID: r.RootPane.PaneID, TerminalID: r.RootPane.TerminalID}
 	if c.WorkspaceID == "" {
 		c.WorkspaceID = r.RootPane.WorkspaceID
 	}
@@ -595,13 +603,8 @@ func (h *Herdr) cliPaneReportAgent(ctx context.Context, paneID, state, message s
 	return err
 }
 
-// cliWorkspaceClose closes a Space. It leaves any git worktree in place.
-func (h *Herdr) cliWorkspaceClose(ctx context.Context, workspaceID string) error {
-	_, err := h.call(ctx, "workspace", "close", workspaceID)
-	return err
-}
-
-// cliTabClose closes a tab.
+// cliTabClose closes a tab. herdr closes the Space with its last tab, and
+// leaves any git worktree in place.
 func (h *Herdr) cliTabClose(ctx context.Context, tabID string) error {
 	_, err := h.call(ctx, "tab", "close", tabID)
 	return err

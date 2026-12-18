@@ -37,6 +37,7 @@ func TestMain(m *testing.M) {
 type fakePane struct {
 	Tab       string `json:"tab"`
 	Workspace string `json:"workspace"`
+	Terminal  string `json:"terminal"`
 	Label     string `json:"label"`
 	Agent     string `json:"agent"`
 	Status    string `json:"status"`
@@ -100,30 +101,49 @@ func (st *fakeState) addTab(ws, label string) (tab, pane string) {
 	tab = fmt.Sprintf("%s:t%d", ws, st.Next)
 	pane = fmt.Sprintf("%s:p%d", ws, st.Next)
 	st.Tabs[tab] = fakeTab{Workspace: ws, Label: label}
-	st.Panes[pane] = &fakePane{Tab: tab, Workspace: ws}
+	st.Panes[pane] = &fakePane{Tab: tab, Workspace: ws, Terminal: fmt.Sprintf("term_%d", st.Next)}
 	return tab, pane
 }
 
+// closeTab closes a tab and its panes and, as herdr does, the Space too when
+// that was its last tab.
 func (st *fakeState) closeTab(tab string) {
+	ws := st.Tabs[tab].Workspace
 	delete(st.Tabs, tab)
 	for id, p := range st.Panes {
 		if p.Tab == tab {
 			delete(st.Panes, id)
 		}
 	}
+	for _, t := range st.Tabs {
+		if t.Workspace == ws {
+			return
+		}
+	}
+	st.closeSpace(ws)
 }
 
 func (st *fakeState) closeSpace(ws string) {
 	delete(st.Spaces, ws)
+	for path, id := range st.Sources {
+		if id == ws {
+			delete(st.Sources, path)
+		}
+	}
 	for id, t := range st.Tabs {
 		if t.Workspace == ws {
-			st.closeTab(id)
+			delete(st.Tabs, id)
+		}
+	}
+	for id, p := range st.Panes {
+		if p.Workspace == ws {
+			delete(st.Panes, id)
 		}
 	}
 }
 
 func fakePaneJSON(id string, p *fakePane) map[string]any {
-	out := map[string]any{"pane_id": id, "tab_id": p.Tab, "workspace_id": p.Workspace, "agent_status": "unknown"}
+	out := map[string]any{"pane_id": id, "tab_id": p.Tab, "workspace_id": p.Workspace, "terminal_id": p.Terminal, "agent_status": "unknown"}
 	if p.Label != "" {
 		out["label"] = p.Label
 	}
@@ -216,6 +236,11 @@ func fakeHerdrMain(args []string) int {
 		if flags["cwd"] == "" || flags["path"] == "" {
 			return fail("invalid_request")
 		}
+		// With no Space open for the Project, herdr opens that one as well.
+		if _, found := st.Sources[flags["cwd"]]; !found {
+			project, _, _ := st.addSpace(filepath.Base(flags["cwd"]))
+			st.Sources[flags["cwd"]] = project
+		}
 		ws, tab, pane := st.addSpace(flags["label"])
 		return ok(created(ws, tab, pane))
 	case "worktree list":
@@ -226,6 +251,10 @@ func fakeHerdrMain(args []string) int {
 		return ok(map[string]any{"type": "worktree_list", "source": source})
 	case "workspace create":
 		ws, tab, pane := st.addSpace(flags["label"])
+		// herdr reports any Space opened at a checkout as that Project's.
+		if _, found := st.Sources[flags["cwd"]]; !found && flags["cwd"] != "" {
+			st.Sources[flags["cwd"]] = ws
+		}
 		return ok(created(ws, tab, pane))
 	case "tab create":
 		ws := flags["workspace"]
@@ -438,7 +467,7 @@ func TestHerdrWorktreeRunOwnsItsSpace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse target: %v", err)
 	}
-	if !target.OwnsSpace || target.Name != spec.Name || target.Owner != spec.Owner {
+	if target.Name != spec.Name || target.Owner != spec.Owner || target.Terminal == "" {
 		t.Fatalf("target = %+v", target)
 	}
 	runs := fake.called("pane", "run")
@@ -487,11 +516,17 @@ func TestHerdrWorktreeRunOwnsItsSpace(t *testing.T) {
 			t.Fatalf("Stop #%d: %v", i+1, err)
 		}
 	}
-	if st := fake.state(); len(st.Spaces) != 0 || len(st.Panes) != 0 {
-		t.Fatalf("after Stop the fake still holds %+v", st)
+	// The run's Space went with its last tab. The Project's Space, which
+	// herdr opened alongside it, is not the run's and stays.
+	st := fake.state()
+	if _, open := st.Spaces[target.Workspace]; open {
+		t.Fatal("the run's Space is still open after Stop")
 	}
-	if closes := fake.called("workspace", "close"); len(closes) != 1 || closes[0][2] != target.Workspace {
-		t.Fatalf("workspace close calls = %v", closes)
+	if projectSpace := st.Sources[spec.ProjectPath]; projectSpace == "" || len(st.Spaces) != 1 {
+		t.Fatalf("after Stop the fake holds %+v, want only the Project's Space", st)
+	}
+	if closes := fake.called("tab", "close"); len(closes) != 1 || closes[0][2] != target.Tab {
+		t.Fatalf("tab close calls = %v", closes)
 	}
 	if st := mustStatus(t, h, binding, spec.RunDir); st.State != StatusLost {
 		t.Fatalf("state after Stop = %d, want lost", st.State)
@@ -505,6 +540,9 @@ func TestHerdrWorktreeRunOwnsItsSpace(t *testing.T) {
 	for _, argv := range fake.calls() {
 		if argv[0] == "server" || argv[0] == "session" {
 			t.Fatalf("adapter touched the herdr server: %v", argv)
+		}
+		if argv[0] == "workspace" && argv[1] == "close" {
+			t.Fatalf("adapter closed a whole Space: %v", argv)
 		}
 	}
 }
@@ -558,7 +596,7 @@ func TestHerdrPrimaryCheckoutRunIsATabInTheProjectSpace(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	target, _ := parseHerdrTarget(binding.Target)
-	if target.OwnsSpace || target.Workspace != projectSpace {
+	if target.Workspace != projectSpace {
 		t.Fatalf("target = %+v, want a tab in %s", target, projectSpace)
 	}
 	if got := fake.state().Tabs[target.Tab].Label; got != spec.Name {
@@ -583,13 +621,63 @@ func TestHerdrPrimaryCheckoutRunIsATabInTheProjectSpace(t *testing.T) {
 		t.Fatal("run's tab still open after Stop")
 	}
 	if n := len(fake.called("workspace", "close")); n != 0 {
-		t.Fatalf("workspace close called %d times for a run that owns only a tab", n)
+		t.Fatalf("workspace close called %d times", n)
 	}
 }
 
-// A pane id that herdr now gives to something else must never be treated as
-// the run's: no close, no report.
-func TestHerdrNeverActsOnAPaneItDidNotTag(t *testing.T) {
+// Two runs in the Project's primary checkout with no Project Space open: herdr
+// reports the Space the first run was given as the Project's, so the second
+// run becomes a tab in it. Stopping the first must not take the second with it.
+func TestHerdrStopLeavesASpaceAnotherRunSharesAlone(t *testing.T) {
+	fake := newFakeHerdr(t)
+	fake.noRun()
+	h := &Herdr{}
+	ctx := context.Background()
+	specA := herdrSpec(t, "autowatch-run-1--a", "true")
+	specB := herdrSpec(t, "autowatch-run-2--b", "true")
+	specB.ProjectPath, specB.WorkDir = specA.ProjectPath, specA.WorkDir
+
+	a, err := h.Start(ctx, specA)
+	if err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	b, err := h.Start(ctx, specB)
+	if err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	ta, _ := parseHerdrTarget(a.Target)
+	tb, _ := parseHerdrTarget(b.Target)
+	if ta.Workspace != tb.Workspace || ta.Tab == tb.Tab {
+		t.Fatalf("A = %+v, B = %+v; want two tabs in one Space", ta, tb)
+	}
+
+	if err := h.Stop(ctx, a); err != nil {
+		t.Fatalf("Stop A: %v", err)
+	}
+	if st := mustStatus(t, h, b, specB.RunDir); st.State != StatusRunning {
+		t.Fatalf("B after Stop A: state = %d, want running", st.State)
+	}
+	if st := mustStatus(t, h, a, specA.RunDir); st.State != StatusLost {
+		t.Fatalf("A after its Stop: state = %d, want lost", st.State)
+	}
+	if _, open := fake.state().Spaces[tb.Workspace]; !open {
+		t.Fatal("Stop A closed the Space B runs in")
+	}
+	// B is now the last tab: its Stop takes the Space with it.
+	if err := h.Stop(ctx, b); err != nil {
+		t.Fatalf("Stop B: %v", err)
+	}
+	if st := fake.state(); len(st.Spaces) != 0 || len(st.Panes) != 0 {
+		t.Fatalf("after both Stops the fake still holds %+v", st)
+	}
+	if n := len(fake.called("workspace", "close")); n != 0 {
+		t.Fatalf("workspace close called %d times", n)
+	}
+}
+
+// A person (or anything else) renaming the run's pane must not make a live
+// run look lost: the label is only how Find and List discover runs.
+func TestHerdrRenamedPaneIsStillTheRun(t *testing.T) {
 	fake := newFakeHerdr(t)
 	fake.noRun()
 	h := &Herdr{}
@@ -600,31 +688,65 @@ func TestHerdrNeverActsOnAPaneItDidNotTag(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	target, _ := parseHerdrTarget(binding.Target)
-	// The same ids now name a pane with someone else's label.
 	fake.edit(func(st *fakeState) { st.Panes[target.Pane].Label = "notes" })
 
-	if st := mustStatus(t, h, binding, spec.RunDir); st.State != StatusLost {
-		t.Fatalf("state = %d, want lost", st.State)
+	if st := mustStatus(t, h, binding, spec.RunDir); st.State != StatusRunning {
+		t.Fatalf("state after a rename = %d, want running", st.State)
 	}
-	if err := h.Stop(ctx, binding); err != nil {
-		t.Fatalf("Stop: %v", err)
+	if _, ok, err := h.Find(ctx, spec.Name); err != nil || ok {
+		t.Fatalf("Find after a rename = %v, %v; want not found", ok, err)
 	}
 	if err := h.Annotate(ctx, binding, DisplayWorking, "x"); err != nil {
 		t.Fatalf("Annotate: %v", err)
 	}
+	if fake.state().Panes[target.Pane].Status != "working" {
+		t.Fatal("Annotate did not reach the renamed pane")
+	}
+	if err := h.Stop(ctx, binding); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if len(fake.state().Panes) != 0 {
+		t.Fatal("Stop left the renamed pane open")
+	}
+}
+
+// A pane id that herdr now gives to a different terminal is not the run's:
+// nothing is closed or reported, and Status is an error rather than lost, so
+// the caller neither fails the run as lost nor dispatches it again.
+func TestHerdrNeverActsOnAPaneItDidNotCreate(t *testing.T) {
+	fake := newFakeHerdr(t)
+	fake.noRun()
+	h := &Herdr{}
+	ctx := context.Background()
+	spec := herdrSpec(t, "autowatch-run-3--x", "true")
+	binding, err := h.Start(ctx, spec)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	target, _ := parseHerdrTarget(binding.Target)
+	// The same pane id now names another terminal, which even carries the
+	// run's label.
+	fake.edit(func(st *fakeState) { st.Panes[target.Pane].Terminal = "term_someone_else" })
+
+	if st, err := h.Status(ctx, binding, spec.RunDir); !errors.Is(err, errHerdrNotOurPane) {
+		t.Fatalf("Status = %+v, %v; want errHerdrNotOurPane", st, err)
+	}
+	if err := h.Stop(ctx, binding); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := h.Annotate(ctx, binding, DisplayWorking, "x"); !errors.Is(err, errHerdrNotOurPane) {
+		t.Fatalf("Annotate error = %v, want errHerdrNotOurPane", err)
+	}
 	if n := len(fake.called("workspace", "close")) + len(fake.called("tab", "close")) + len(fake.called("pane", "report-agent")); n != 0 {
-		t.Fatalf("adapter acted on a pane it did not tag (%d calls)", n)
+		t.Fatalf("adapter acted on a pane it did not create (%d calls)", n)
 	}
-	if len(fake.state().Spaces) != 1 {
-		t.Fatal("the foreign Space was closed")
-	}
-	if _, ok, _ := h.Find(ctx, spec.Name); ok {
-		t.Fatal("Find returned a pane without the run's tag")
+	if len(fake.state().Panes) != 1 {
+		t.Fatal("the foreign pane was closed")
 	}
 }
 
 func TestHerdrStatus(t *testing.T) {
-	binding := herdrTarget{Workspace: "w1", Tab: "w1:t1", Pane: "w1:p1", OwnsSpace: true, Owner: "o", Name: "n"}.binding("herdr")
+	binding := herdrTarget{Workspace: "w1", Tab: "w1:t1", Pane: "w1:p1", Terminal: "term_1", Owner: "o", Name: "n"}.binding("herdr")
 
 	t.Run("no server is lost", func(t *testing.T) {
 		fake := newFakeHerdr(t)
@@ -693,7 +815,7 @@ func TestHerdrCallsAreBoundedByTheTimeout(t *testing.T) {
 	fake.fail("all", "hang")
 	h := &Herdr{Timeout: 200 * time.Millisecond}
 	ctx := context.Background()
-	binding := herdrTarget{Workspace: "w1", Tab: "w1:t1", Pane: "w1:p1", Owner: "o", Name: "n"}.binding("herdr")
+	binding := herdrTarget{Workspace: "w1", Tab: "w1:t1", Pane: "w1:p1", Terminal: "term_1", Owner: "o", Name: "n"}.binding("herdr")
 
 	started := time.Now()
 	if _, err := h.Status(ctx, binding, t.TempDir()); !errors.Is(err, context.DeadlineExceeded) {
@@ -767,7 +889,7 @@ func TestHerdrStartFailures(t *testing.T) {
 	t.Run("pane run fails and the close cannot be confirmed", func(t *testing.T) {
 		fake := newFakeHerdr(t)
 		fake.fail("pane run", "internal_error")
-		fake.fail("workspace close", "internal_error")
+		fake.fail("tab close", "internal_error")
 		b, err := (&Herdr{}).Start(ctx, herdrSpec(t, "autowatch-run-1--a", "true"))
 		if !errors.Is(err, ErrStartUncertain) {
 			t.Fatalf("Start error = %v, want ErrStartUncertain", err)
@@ -785,8 +907,11 @@ func TestHerdrStartFailures(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Start: %v", err)
 		}
-		if target, _ := parseHerdrTarget(b.Target); !target.OwnsSpace {
-			t.Fatalf("target = %+v, want a Space of its own", target)
+		if n := len(fake.called("workspace", "create")); n != 1 {
+			t.Fatalf("workspace create called %d times, want a Space of its own", n)
+		}
+		if target, _ := parseHerdrTarget(b.Target); target.Workspace == "w-gone" {
+			t.Fatalf("target = %+v, still in the closed Space", target)
 		}
 	})
 	t.Run("missing name", func(t *testing.T) {
@@ -802,26 +927,26 @@ func TestHerdrStartFailures(t *testing.T) {
 
 func TestHerdrTargetRoundTrip(t *testing.T) {
 	for _, in := range []herdrTarget{
-		{Workspace: "w27", Tab: "w27:t1", Pane: "w27:p1", OwnsSpace: true, Owner: "auto-stack", Name: "autowatch-run-12--nightly"},
-		{Workspace: "w1", Tab: "w1:t2", Pane: "w1:p2", Owner: "odd, owner=x:y", Name: "name with, =:% chars"},
-		{Workspace: "w1", Tab: "w1:t2", Pane: "w1:p2", Name: "no-owner"},
+		{Workspace: "w27", Tab: "w27:t1", Pane: "w27:p1", Terminal: "term_662eaf7d431fa3d", Owner: "auto-stack", Name: "autowatch-run-12--nightly"},
+		{Workspace: "w1", Tab: "w1:t2", Pane: "w1:p2", Terminal: "term_2", Owner: "odd, owner=x:y", Name: "name with, =:% chars"},
+		{Workspace: "w1", Tab: "w1:t2", Pane: "w1:p2", Terminal: "term_2", Name: "no-owner"},
 	} {
 		got, err := parseHerdrTarget(in.encode())
 		if err != nil || got != in {
 			t.Fatalf("round trip of %+v = %+v, %v", in, got, err)
 		}
-		fromPane, ok := targetFromPane(&herdrPane{PaneID: in.Pane, TabID: in.Tab, WorkspaceID: in.Workspace, Label: in.tag()})
+		fromPane, ok := targetFromPane(&herdrPane{PaneID: in.Pane, TabID: in.Tab, WorkspaceID: in.Workspace, TerminalID: in.Terminal, Label: in.tag()})
 		if !ok || fromPane != in {
 			t.Fatalf("tag round trip of %+v = %+v, %v", in, fromPane, ok)
 		}
 	}
-	for _, bad := range []string{"", "autowatch-run-1--x", "ws=w1,tab=t,pane=p,owns=all,owner=,name=n", "ws=w1,tab=t,pane=p,owns=tab,owner=,name="} {
+	for _, bad := range []string{"", "autowatch-run-1--x", "ws=w1,tab=t,pane=p,owner=,name=n", "ws=w1,tab=t,pane=p,term=x,owner=,name="} {
 		if _, err := parseHerdrTarget(bad); err == nil {
 			t.Fatalf("parseHerdrTarget(%q) succeeded", bad)
 		}
 	}
-	for _, label := range []string{"", "notes", "autowatch", "autowatch:space:o", "autowatch:pane:o:n", "other:space:o:n"} {
-		if _, ok := targetFromPane(&herdrPane{PaneID: "p", TabID: "t", WorkspaceID: "w", Label: label}); ok {
+	for _, label := range []string{"", "notes", "autowatch", "autowatch:o", "autowatch:o:n:extra", "other:o:n"} {
+		if _, ok := targetFromPane(&herdrPane{PaneID: "p", TabID: "t", WorkspaceID: "w", TerminalID: "x", Label: label}); ok {
 			t.Fatalf("pane label %q was taken for an ownership tag", label)
 		}
 	}
@@ -911,5 +1036,135 @@ func TestHerdrRealCLI(t *testing.T) {
 	// No exit file in an empty run dir and no pane: lost, not an error.
 	if st := mustStatus(t, h, binding, t.TempDir()); st.State != StatusLost {
 		t.Fatalf("state of a closed pane = %d, want lost", st.State)
+	}
+}
+
+// TestHerdrRealCLISharedSpace checks, against the real herdr CLI, the two
+// behaviours a fake cannot settle: that herdr puts a second primary-checkout
+// run in the Space the first one was given, and that neither a renamed pane
+// nor herdr's own agent detection makes a live run look lost. Off unless
+// AUTOWATCH_HERDR_E2E=1. It creates Spaces only for a scratch git repo of its
+// own and closes only the tabs it created.
+func TestHerdrRealCLISharedSpace(t *testing.T) {
+	if os.Getenv("AUTOWATCH_HERDR_E2E") != "1" {
+		t.Skip("set AUTOWATCH_HERDR_E2E=1 to run against the real herdr CLI (needs a running herdr server)")
+	}
+	for _, bin := range []string{"herdr", "git"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skipf("%s not installed", bin)
+		}
+	}
+	h := &Herdr{}
+	ctx := context.Background()
+	repo := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"-c", "user.email=e2e@example.com", "-c", "user.name=e2e", "commit", "-q", "--allow-empty", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	// A process herdr detects as an agent, without calling the real one.
+	stubDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stubDir, "claude"), []byte("#!/bin/sh\nsleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unique := fmt.Sprintf("autowatch-e2e-%d-%d", os.Getpid(), time.Now().UnixNano())
+	start := func(suffix, cmd string) (Binding, *StartSpec) {
+		t.Helper()
+		spec := herdrSpec(t, unique+"-"+suffix, cmd)
+		spec.ProjectPath, spec.WorkDir, spec.Owner = repo, repo, unique
+		binding, err := h.Start(ctx, spec)
+		if err != nil && !errors.Is(err, ErrStartUncertain) {
+			t.Fatalf("Start %s: %v", suffix, err)
+		}
+		t.Cleanup(func() {
+			if stopErr := h.Stop(context.Background(), binding); stopErr != nil {
+				t.Errorf("cleanup Stop %s: %v (close the tab labelled %q by hand)", suffix, stopErr, spec.Name)
+			}
+		})
+		if err != nil {
+			t.Fatalf("Start %s: %v", suffix, err)
+		}
+		return binding, spec
+	}
+
+	a, specA := start("a", "sleep 60")
+	b, specB := start("b", shellQuote(filepath.Join(stubDir, "claude"))+" -p hi")
+	ta, _ := parseHerdrTarget(a.Target)
+	tb, _ := parseHerdrTarget(b.Target)
+	if ta.Workspace != tb.Workspace || ta.Tab == tb.Tab {
+		t.Fatalf("A = %+v, B = %+v; herdr 0.9.0 puts B in a tab of the Space A was given", ta, tb)
+	}
+
+	// Give herdr time to detect the agent in B's pane, then confirm it left
+	// the label and the terminal id alone.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		out, err := exec.Command("herdr", "pane", "get", tb.Pane).Output()
+		if err != nil {
+			t.Fatalf("herdr pane get: %v", err)
+		}
+		var got struct {
+			Result struct {
+				Pane struct {
+					Agent      string `json:"agent"`
+					Label      string `json:"label"`
+					TerminalID string `json:"terminal_id"`
+				} `json:"pane"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatalf("herdr pane get: %v: %s", err, out)
+		}
+		if p := got.Result.Pane; p.Agent == "claude" {
+			if p.Label != tb.tag() || p.TerminalID != tb.Terminal {
+				t.Fatalf("after agent detection the pane has label %q and terminal %q, want %q and %q", p.Label, p.TerminalID, tb.tag(), tb.Terminal)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("herdr never detected the claude-named process")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if err := h.Annotate(ctx, b, DisplayWorking, "e2e"); err != nil {
+		t.Fatalf("Annotate B: %v", err)
+	}
+	if found, ok, err := h.Find(ctx, specB.Name); err != nil || !ok || found != b {
+		t.Fatalf("Find B after detection and Annotate = %+v, %v, %v; want %+v", found, ok, err, b)
+	}
+
+	// A person renames B's pane: still the run.
+	if err := h.cliPaneRename(ctx, tb.Pane, "renamed by a person"); err != nil {
+		t.Fatalf("rename B's pane: %v", err)
+	}
+	if st := mustStatus(t, h, b, specB.RunDir); st.State != StatusRunning {
+		t.Fatalf("B after its pane was renamed: state = %d, want running", st.State)
+	}
+
+	// Stopping A leaves the Space, and B in it.
+	if err := h.Stop(ctx, a); err != nil {
+		t.Fatalf("Stop A: %v", err)
+	}
+	if st := mustStatus(t, h, a, specA.RunDir); st.State != StatusLost {
+		t.Fatalf("A after its Stop: state = %d, want lost", st.State)
+	}
+	if st := mustStatus(t, h, b, specB.RunDir); st.State != StatusRunning {
+		t.Fatalf("B after Stop A: state = %d, want running", st.State)
+	}
+
+	// B is the last tab: stopping it closes the Space the test created.
+	if err := h.Stop(ctx, b); err != nil {
+		t.Fatalf("Stop B: %v", err)
+	}
+	if st := mustStatus(t, h, b, specB.RunDir); st.State != StatusLost {
+		t.Fatalf("B after its Stop: state = %d, want lost", st.State)
+	}
+	if source, err := h.cliWorktreeSource(ctx, repo); err != nil || source != "" {
+		t.Fatalf("after both Stops herdr still reports Space %q for the scratch repo (%v)", source, err)
 	}
 }
