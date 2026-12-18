@@ -1,5 +1,5 @@
 ---
-hash: "efc85f9b"
+hash: "996af712"
 id: "7b8cda70"
 read_when: "implementing or consuming bus events, adding a new event type, understanding the wire format or delivery guarantees"
 summary: "The auto-bus standard: CloudEvents-shaped envelope, JSON-RPC 2.0 framing, HTTP and WebSocket transport bindings, at-most-once delivery contract, dotted event-type registry, and watch.task.* paper mapping."
@@ -398,13 +398,14 @@ Delivery follows the same at-most-once contract as all bus events (section 5).
 
 ### 6.4 `watch.*` -- auto-watch daemon events
 
-The auto-watch daemon is the named second adopter of the bus standard. The `watch.task.started`, `watch.task.completed`, and `watch.task.failed` types are **live producers**: they are emitted by the daemon's task RPCs over the bus, in addition to being stored in SQLite via `store.EventInput`. The remaining types are paper mappings — defined here to validate the envelope design, with implementation deferred.
+The auto-watch daemon is the named second adopter of the bus standard. The `watch.task.started`, `watch.task.completed`, `watch.task.failed` and `watch.task.quarantined` types are **live producers**: they are emitted by the daemon's task RPCs over the bus, in addition to being stored in SQLite via `store.EventInput`. The remaining types are paper mappings — defined here to validate the envelope design, with implementation deferred.
 
 | Bus type | Current `event_type` | Status | Description |
 |----------|---------------------|--------|-------------|
 | `watch.task.started` | `task_started` | Live | A watched task has begun execution |
 | `watch.task.completed` | `task_completed` | Live | A watched task completed successfully |
 | `watch.task.failed` | `task_failed` | Live | A watched task failed (exit code != 0, timeout, worker not started) |
+| `watch.task.quarantined` | `task_quarantined` | Live | A TaskDef reached its limit of failed runs of its own (exit non-zero, no exit code, timed out) and is no longer dispatched by Triggers. Emitted once, with the `WatchTaskData` of the run that tipped it; `message` names the remediation |
 | `watch.task.reserved` | `task_reserved` | Paper | A run slot has been reserved for a task |
 | `watch.task.skipped` | `task_skipped_dedup` | Paper | A task was skipped due to deduplication |
 | `watch.trigger.evaluated` | `trigger_evaluated` | Paper | A trigger was evaluated (fired or not) |

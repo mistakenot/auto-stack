@@ -116,7 +116,8 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-// checkWatchSettings reports the global watch settings (default_backend) with
+// checkWatchSettings reports the global watch settings (default_backend,
+// quarantine_after_failures) with
 // the same load-and-validate call, message and remediation as `auto watch
 // start`, which exits on the same error.
 func checkWatchSettings(backends []string) model.DoctorCheck {

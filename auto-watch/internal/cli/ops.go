@@ -68,15 +68,17 @@ func newStartCmd(application *app.App) *cobra.Command {
 			}
 			defer func() { _ = db.Close() }()
 
-			// Host-level default Backend. Unlike a bad TaskDef, which the tick
-			// skips per entry, a bad default would misroute every TaskDef with
-			// no backend field, so it is a usage error that stops the start. It
-			// is resolved before the preflight so the start prints this one
-			// message rather than the doctor's watch_settings check as well.
-			defaultBackend, err := loadDefaultBackend(application.Backends.Names())
+			// Host-level watch settings: the default Backend and the quarantine
+			// threshold. Unlike a bad TaskDef, which the tick skips per entry, a
+			// bad default would misroute every TaskDef with no backend field, so
+			// it is a usage error that stops the start. They are resolved before
+			// the preflight so the start prints this one message rather than the
+			// doctor's watch_settings check as well.
+			watchSettings, err := config.ResolveSettings(application.Backends.Names())
 			if err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
+			defaultBackend := watchSettings.DefaultBackend
 
 			// Startup preflight: the store is already open (openStore above), so
 			// the only remaining fatal checks are the settings dir and host
@@ -114,6 +116,7 @@ func newStartCmd(application *app.App) *cobra.Command {
 			if err := service.SetDefaultBackend(defaultBackend); err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
+			service.SetQuarantineAfter(watchSettings.QuarantineAfterFailures)
 			if once {
 				if err := writePIDMetadata(); err != nil {
 					return &ExitError{Code: 1, Err: err}
@@ -375,6 +378,15 @@ func writeDoctorStats(w io.Writer, stats *doctor.Stats) {
 		backoff = strconv.Itoa(*stats.Backoff.TaskDefs)
 	}
 	fmt.Fprintf(w, "  TaskDefs in backoff: %s\n", backoff)
+	if quarantined := stats.Quarantined; quarantined != nil {
+		fmt.Fprintf(w, "  TaskDefs quarantined: %d\n", quarantined.Total)
+		for i := range quarantined.TaskDefs {
+			q := &quarantined.TaskDefs[i]
+			fmt.Fprintf(w, "    %s/%s since %s; lift with: %s\n", q.ProjectID, q.TaskID, q.QuarantinedAt, q.Remediation)
+		}
+	} else {
+		fmt.Fprintln(w, "  TaskDefs quarantined: unknown")
+	}
 	fmt.Fprintf(w, "  owed fires: %s\n", byReason(stats.OwedFires))
 	if projects := stats.Projects; projects != nil {
 		fmt.Fprintf(w, "  projects: %d registered, %d usable, %d skipped\n", projects.Registered, projects.Usable, projects.Skipped)
@@ -660,6 +672,11 @@ func collectHealth(ctx context.Context, db *store.Store, now func() time.Time) (
 		return "", nil, err
 	}
 	issues = append(issues, dedupGroups...)
+	quarantined, err := quarantineIssues(ctx, db)
+	if err != nil {
+		return "", nil, err
+	}
+	issues = append(issues, quarantined...)
 
 	// stop_unconfirmed: a past-deadline run whose backend Stop could not be
 	// confirmed is kept running (so no overlapping run starts) and flagged here
@@ -811,16 +828,4 @@ func writePIDMetadataWithAddrs(rpcAddr, hookAddr string) error {
 		"hookAddr":  hookAddr,
 	}
 	return textout.WriteJSONFile(pidPath, payload)
-}
-
-// loadDefaultBackend reads default_backend from the global watch settings and
-// validates it against the registered Backend names. Empty means "not set".
-// The load and the validation are config.ResolveSettings, the same call the
-// doctor's watch_settings check makes.
-func loadDefaultBackend(backends []string) (string, error) {
-	settings, err := config.ResolveSettings(backends)
-	if err != nil {
-		return "", err
-	}
-	return settings.DefaultBackend, nil
 }

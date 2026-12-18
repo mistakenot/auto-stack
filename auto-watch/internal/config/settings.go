@@ -24,6 +24,10 @@ type Settings struct {
 	// on. Empty means the built-in default (tmux). The Backend is never
 	// auto-detected: it is this setting or a TaskDef's own field.
 	DefaultBackend string `json:"default_backend,omitempty"`
+	// QuarantineAfterFailures is the number of consecutive failed runs after
+	// which a TaskDef is quarantined (no Trigger dispatches it until it is
+	// unquarantined). Zero or absent means the built-in default of 8.
+	QuarantineAfterFailures int `json:"quarantine_after_failures,omitempty"`
 }
 
 // SettingsPath returns ~/.auto/watch/settings.json.
@@ -71,6 +75,15 @@ func ValidateSettings(settings Settings, backends []string) []model.ValidationEr
 			Value:   settings.DefaultBackend,
 		})
 	}
+	if settings.QuarantineAfterFailures < 0 {
+		errs = append(errs, model.ValidationError{
+			Code:    "invalid_quarantine_after_failures",
+			Path:    "$.quarantine_after_failures",
+			Field:   "quarantine_after_failures",
+			Message: "quarantine_after_failures must be 1 or more; remove it to use the default of 8",
+			Value:   settings.QuarantineAfterFailures,
+		})
+	}
 	return errs
 }
 
@@ -109,10 +122,20 @@ func ResolveSettings(backends []string) (Settings, error) {
 	if errs := ValidateSettings(settings, backends); len(errs) > 0 {
 		registered := append([]string(nil), backends...)
 		sort.Strings(registered)
+		// One remediation per invalid field, in the order the errors are listed.
+		remediations := []string{}
+		for i := range errs {
+			switch errs[i].Field {
+			case "default_backend":
+				remediations = append(remediations, fmt.Sprintf("set default_backend in %s to one of: %s, or remove it to use %s",
+					path, strings.Join(registered, ", "), model.DefaultBackend))
+			case "quarantine_after_failures":
+				remediations = append(remediations, fmt.Sprintf("set quarantine_after_failures in %s to 1 or more, or remove it to use the default of 8", path))
+			}
+		}
 		return Settings{}, &SettingsError{
-			Message: "global watch settings are invalid:\n" + textout.FormatValidationErrors(errs),
-			Remediation: fmt.Sprintf("set default_backend in %s to one of: %s, or remove it to use %s",
-				path, strings.Join(registered, ", "), model.DefaultBackend),
+			Message:     "global watch settings are invalid:\n" + textout.FormatValidationErrors(errs),
+			Remediation: strings.Join(remediations, "\n"),
 		}
 	}
 	return settings, nil

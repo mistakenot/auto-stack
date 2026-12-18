@@ -41,6 +41,7 @@ func TestWatchTaskTypeConstantsMatchDottedType(t *testing.T) {
 		TypeWatchTaskStarted,
 		TypeWatchTaskCompleted,
 		TypeWatchTaskFailed,
+		TypeWatchTaskQuarantined,
 	}
 	for _, typ := range types {
 		if !dottedTypeRe.MatchString(typ) {

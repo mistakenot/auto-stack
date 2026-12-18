@@ -76,10 +76,10 @@ type Service struct {
 	// means the registry default (tmux).
 	defaultBackend string
 
-	// backoff tracks per-(Project, TaskDef) consecutive failures so a broken
-	// task does not redispatch every tick. Keyed by projectID:taskID. Guarded by
-	// dispatchMu (Reap updates it; the dispatch paths read it).
-	backoff map[string]*backoffState
+	// quarantineAfter is the failure streak that quarantines a TaskDef (the
+	// global watch setting quarantine_after_failures). The streak itself lives
+	// in the store (see backoff.go), so it survives a daemon restart.
+	quarantineAfter int
 	// configWarningsSeen dedups repeated config_warning / validation events so the
 	// same warning is logged once rather than every tick. Guarded by dispatchMu.
 	configWarningsSeen map[string]bool
@@ -93,16 +93,6 @@ type Service struct {
 	orphansReconciled bool
 }
 
-// backoffState records the failure streak for a single projectID:taskID key.
-type backoffState struct {
-	consecutiveFailures int
-	lastFailure         time.Time
-}
-
-func backoffKey(projectID, taskID string) string {
-	return projectID + ":" + taskID
-}
-
 // configError marks a tickProject failure as a configuration fault (unloadable
 // config or an invalid project id) rather than a system fault (git, store,
 // dispatch). Tick logs the former as config_warning and the latter as
@@ -112,21 +102,6 @@ type configError struct{ err error }
 
 func (e *configError) Error() string { return e.err.Error() }
 func (e *configError) Unwrap() error { return e.err }
-
-// backoffWindow returns the suppression window for the given consecutive-failure
-// count: min(1min * 2^(failures-1), 64min), i.e. 1, 2, 4, 8, 16, 32, 64 minutes.
-// A non-positive failure count yields a zero window (dispatch allowed).
-func backoffWindow(failures int) time.Duration {
-	if failures < 1 {
-		return 0
-	}
-	shift := failures - 1
-	const maxShift = 6 // 2^6 = 64 minutes (the cap)
-	if shift > maxShift {
-		shift = maxShift
-	}
-	return time.Minute * time.Duration(int64(1)<<uint(shift))
-}
 
 type Lock struct {
 	file *os.File
@@ -143,7 +118,7 @@ func New(db *store.Store, backends *backend.Registry, output io.Writer, now func
 		Now:                now,
 		hub:                hub,
 		retentionDays:      defaultRetentionDays,
-		backoff:            map[string]*backoffState{},
+		quarantineAfter:    DefaultQuarantineAfter,
 		configWarningsSeen: map[string]bool{},
 	}
 }
@@ -195,6 +170,11 @@ func (s *Service) Dispatch(ctx context.Context, in *store.ReserveRunInput, task 
 	s.dispatchMu.Lock()
 	defer s.dispatchMu.Unlock()
 
+	// A TaskDef whose definition changed since its failure streak was earned
+	// starts clean: the failing thing is no longer what runs.
+	if err := s.stampTaskConfig(ctx, in.ProjectID, in.TriggerID, in.TaskID, task); err != nil {
+		return 0, err
+	}
 	runID, err := s.Store.ReserveRun(ctx, in)
 	if err != nil {
 		return 0, err
@@ -588,7 +568,7 @@ func (s *Service) Reap(ctx context.Context) error {
 			s.dispatchMu.Unlock()
 			continue
 		}
-		updated, err := s.Store.MarkRunTerminal(ctx, run.ID, model.RunFailed, nil, now, message)
+		updated, err := s.markTerminal(ctx, &fresh, model.RunFailed, nil, now, message, "")
 		if err != nil {
 			s.dispatchMu.Unlock()
 			return err
@@ -598,9 +578,9 @@ func (s *Service) Reap(ctx context.Context) error {
 			s.dispatchMu.Unlock()
 			continue
 		}
-		// Abandoned pending runs are failures too — extend the backoff streak
-		// (dispatchMu already held).
-		s.recordRunOutcome(run.ProjectID, run.TaskID, model.RunFailed, now)
+		// Abandoned pending runs are failures too: markTerminal extended the
+		// backoff streak in the same transaction. With no reason they are not
+		// failures of the task itself, so they never count toward quarantine.
 		logErr := s.logEvent(ctx, &store.EventInput{
 			Timestamp: now,
 			Level:     "error",
@@ -948,23 +928,15 @@ func (s *Service) finishRun(ctx context.Context, run *model.RunRecord, now time.
 	// once-only dedup mechanism: a run another writer already finished reports
 	// updated=false, so we mark nothing and emit nothing. fresh is re-read only
 	// for the bus event's provenance.
-	var updated bool
-	var err error
-	if u.state == model.RunFailed && u.reason != "" {
-		updated, err = s.Store.MarkRunFailedWithReason(ctx, run.ID, u.exitCode, now, u.errorMessage, u.reason)
-	} else {
-		updated, err = s.Store.MarkRunTerminal(ctx, run.ID, u.state, u.exitCode, now, u.errorMessage)
-	}
+	// The same transaction maintains failure backoff: a failed run extends the
+	// TaskDef's streak (and may quarantine it); a successful run clears it.
+	updated, err := s.markTerminal(ctx, &fresh, u.state, u.exitCode, now, u.errorMessage, u.reason)
 	if err != nil {
 		return err
 	}
 	if !updated {
 		return nil
 	}
-
-	// Maintain failure backoff (dispatchMu already held): a failed run extends
-	// the projectID:taskID streak; a successful run clears it.
-	s.recordRunOutcome(run.ProjectID, run.TaskID, u.state, now)
 
 	eventType := "task_completed"
 	level := "info"
@@ -1440,19 +1412,20 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 	taskIDs := append([]string(nil), trigger.Tasks...)
 	sort.Strings(taskIDs)
 	for _, taskID := range taskIDs {
-		if skip, nextEligible := s.shouldBackoff(projectID, taskID, now); skip {
-			if logErr := s.logBackoff(ctx, projectID, triggerID, taskID, nextEligible, now); logErr != nil {
-				return logErr
-			}
+		task := tasks[taskID]
+		blocked, err := s.gateDispatch(ctx, now, projectID, triggerID, taskID, task)
+		if err != nil {
+			return err
+		}
+		if blocked != "" {
 			if branchFilter {
-				if err := s.Store.UpsertOwedFire(ctx, projectID, triggerID, taskID, "backoff", now); err != nil {
+				if err := s.Store.UpsertOwedFire(ctx, projectID, triggerID, taskID, blocked, now); err != nil {
 					return err
 				}
 			}
 			continue
 		}
-		task := tasks[taskID]
-		_, err := s.Dispatch(ctx, &store.ReserveRunInput{
+		_, err = s.Dispatch(ctx, &store.ReserveRunInput{
 			ProjectID:   projectID,
 			ProjectPath: projectPath,
 			TriggerID:   triggerID,
@@ -1652,17 +1625,18 @@ func (s *Service) evaluateFileCreatedTrigger(ctx context.Context, now time.Time,
 	taskIDs := append([]string(nil), trigger.Tasks...)
 	sort.Strings(taskIDs)
 	for _, taskID := range taskIDs {
-		if skip, nextEligible := s.shouldBackoff(projectID, taskID, now); skip {
-			if logErr := s.logBackoff(ctx, projectID, triggerID, taskID, nextEligible, now); logErr != nil {
-				return logErr
-			}
-			if err := s.Store.UpsertOwedFire(ctx, projectID, triggerID, taskID, "backoff", now); err != nil {
+		task := tasks[taskID]
+		blocked, err := s.gateDispatch(ctx, now, projectID, triggerID, taskID, task)
+		if err != nil {
+			return err
+		}
+		if blocked != "" {
+			if err := s.Store.UpsertOwedFire(ctx, projectID, triggerID, taskID, blocked, now); err != nil {
 				return err
 			}
 			continue
 		}
-		task := tasks[taskID]
-		_, err := s.Dispatch(ctx, &store.ReserveRunInput{
+		_, err = s.Dispatch(ctx, &store.ReserveRunInput{
 			ProjectID:   projectID,
 			ProjectPath: projectPath,
 			TriggerID:   triggerID,
@@ -1722,7 +1696,7 @@ func resourceKeyFor(triggerID, triggerType string) string {
 // drainOwedFires retries every owed fire recorded for the Project before its
 // Triggers are evaluated this tick. An owed fire whose Trigger no longer exists,
 // or whose TaskDef is gone or no longer linked to the Trigger, is discarded with
-// an Event. One whose TaskDef is still backed off is left for a later tick.
+// an Event. One whose TaskDef is still backed off or quarantined is left for a later tick.
 // Otherwise it is Dispatched with the same resource_key scheme as the normal
 // path: on a successful dispatch the row is deleted; a still-blocked (deduped) or
 // freshly failed dispatch keeps the row so it retries once unblocked. Only a
@@ -1749,8 +1723,13 @@ func (s *Service) drainOwedFires(ctx context.Context, now time.Time, projectID, 
 			}
 			continue
 		}
-		if skip, _ := s.shouldBackoff(projectID, fire.TaskID, now); skip {
-			// Still backed off — leave it for a later tick once the window clears.
+		blocked, _, err := s.dispatchBlocked(ctx, projectID, fire.TriggerID, fire.TaskID, task, now)
+		if err != nil {
+			return err
+		}
+		if blocked != "" {
+			// Still backed off or quarantined — leave it for a later tick, once
+			// the window clears or the TaskDef is unquarantined.
 			continue
 		}
 		_, derr := s.Dispatch(ctx, &store.ReserveRunInput{
@@ -2079,19 +2058,18 @@ func isWorktree(path string) bool {
 // %d: %w", id, runErr) joined (errors.Join) with any error from recording the
 // failure — so Dispatch and the RPC task.run propagate it instead of reporting
 // success (the swallowed-start-error bug). Callers (Dispatch, startWorker) hold
-// dispatchMu, as recordRunOutcome requires.
+// dispatchMu, as markTerminal requires.
 func (s *Service) failRun(ctx context.Context, run *model.RunRecord, worktreePath string, runErr error) error {
 	now := s.Now()
 	wrapErr := fmt.Errorf("start run %d: %w", run.ID, runErr)
 	var recErr error
 
-	updated, err := s.Store.MarkRunFailedWithReason(ctx, run.ID, nil, now, runErr.Error(), reasonStartFailed)
+	// A startup/dispatch-time failure is marked terminal here and never reaches
+	// Reap, so this single chokepoint also extends the failure-backoff streak.
+	updated, err := s.markTerminal(ctx, run, model.RunFailed, nil, now, runErr.Error(), reasonStartFailed)
 	if err != nil {
 		recErr = errors.Join(recErr, err)
 	} else if updated {
-		// A startup/dispatch-time failure is marked terminal here and never reaches
-		// Reap, so record it for failure backoff at this single chokepoint.
-		s.recordRunOutcome(run.ProjectID, run.TaskID, model.RunFailed, now)
 		if worktreePath != "" {
 			run.WorktreePath = worktreePath
 		}
@@ -2245,43 +2223,6 @@ func (s *Service) logValidationErrors(ctx context.Context, now time.Time, projec
 	return nil
 }
 
-// shouldBackoff reports whether dispatch for projectID:taskID must be skipped
-// because the task is within its failure-backoff window, and the time it next
-// becomes eligible. Guarded by dispatchMu so it is consistent with Reap's
-// updates.
-func (s *Service) shouldBackoff(projectID, taskID string, now time.Time) (bool, time.Time) {
-	s.dispatchMu.Lock()
-	defer s.dispatchMu.Unlock()
-	st := s.backoff[backoffKey(projectID, taskID)]
-	if st == nil || st.consecutiveFailures < 1 {
-		return false, time.Time{}
-	}
-	nextEligible := st.lastFailure.Add(backoffWindow(st.consecutiveFailures))
-	if now.Before(nextEligible) {
-		return true, nextEligible
-	}
-	return false, time.Time{}
-}
-
-// recordRunOutcome updates the failure-backoff streak for a run's
-// projectID:taskID when it reaches a terminal state. A failure increments the
-// streak and stamps the failure time; success clears it. The caller MUST hold
-// dispatchMu (Reap already does).
-func (s *Service) recordRunOutcome(projectID, taskID string, state model.RunState, now time.Time) {
-	key := backoffKey(projectID, taskID)
-	if state == model.RunFailed {
-		st := s.backoff[key]
-		if st == nil {
-			st = &backoffState{}
-			s.backoff[key] = st
-		}
-		st.consecutiveFailures++
-		st.lastFailure = now
-		return
-	}
-	delete(s.backoff, key)
-}
-
 // warningSeen reports whether a warning with the given dedup key has already been
 // logged this daemon lifetime, marking it seen on first sight. Guarded by
 // dispatchMu. Used to suppress repeated config_warning / validation noise that
@@ -2294,23 +2235,6 @@ func (s *Service) warningSeen(key string) bool {
 	}
 	s.configWarningsSeen[key] = true
 	return false
-}
-
-// logBackoff records a task_backoff Event when a TaskDef's dispatch is skipped
-// because it is inside its failure-backoff window. It replaces the raw stderr
-// line the daemon used to print, so the skip is queryable through the journal
-// (auto watch logs) and formatted consistently with other Events.
-func (s *Service) logBackoff(ctx context.Context, projectID, triggerID, taskID string, nextEligible, now time.Time) error {
-	return s.logEvent(ctx, &store.EventInput{
-		Timestamp: now,
-		Level:     "info",
-		EventType: "task_backoff",
-		ProjectID: projectID,
-		TriggerID: triggerID,
-		TaskID:    taskID,
-		Message:   fmt.Sprintf("task %s backed off until %s", taskID, nextEligible.UTC().Format(time.RFC3339)),
-		Metadata:  map[string]any{"next_eligible": nextEligible.UTC().Format(time.RFC3339)},
-	})
 }
 
 func (s *Service) logEvent(ctx context.Context, input *store.EventInput) error {

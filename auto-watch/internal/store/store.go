@@ -295,7 +295,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 	}
 	// v4: the daemon-assigned agent Session id on runs. Forward-only, same
 	// column-add pattern as v3.
-	return s.migrateRunsV4(ctx)
+	if err := s.migrateRunsV4(ctx); err != nil {
+		return err
+	}
+	// v5: the persisted per-TaskDef failure streak (backoff and quarantine).
+	return s.migrateV5(ctx)
 }
 
 // migrateRunsV4 adds the agent_session_id column to the runs table if it is

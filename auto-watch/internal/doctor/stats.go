@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/mistakenot/auto-watch/internal/config"
+	"github.com/mistakenot/auto-watch/internal/daemon"
 	"github.com/mistakenot/auto-watch/internal/model"
 	"github.com/mistakenot/auto-watch/internal/store"
 )
@@ -20,6 +21,7 @@ type Stats struct {
 	Runs        *RunStats         `json:"runs"`
 	Failures24h *CountStats       `json:"failures_24h"`
 	Backoff     BackoffStats      `json:"backoff"`
+	Quarantined *QuarantineStats  `json:"quarantined"`
 	OwedFires   *CountStats       `json:"owed_fires"`
 	Projects    *ProjectStats     `json:"projects"`
 	Unavailable map[string]string `json:"unavailable,omitempty"`
@@ -63,13 +65,27 @@ type CountStats struct {
 	ByReason map[string]int `json:"by_reason"`
 }
 
-// BackoffStats is the number of TaskDefs in failure backoff. The streak lives
-// in the daemon's memory, so another process cannot read it: TaskDefs is null
-// and Note says so until backoff is persisted (auto-8aw.6). Owed fires with
-// reason "backoff" are the visible part meanwhile.
+// BackoffStats is the number of TaskDefs inside a failure-backoff window right
+// now: a stored failure streak, not quarantined, whose window has not ended.
+// Null when the store could not be read (or predates schema v5).
 type BackoffStats struct {
-	TaskDefs *int   `json:"task_defs"`
-	Note     string `json:"note,omitempty"`
+	TaskDefs *int `json:"task_defs"`
+}
+
+// QuarantineStats lists the quarantined TaskDefs: no Trigger dispatches them
+// until each is lifted.
+type QuarantineStats struct {
+	Total    int                  `json:"total"`
+	TaskDefs []QuarantinedTaskDef `json:"task_defs"`
+}
+
+// QuarantinedTaskDef is one quarantined TaskDef with the command that lifts it.
+type QuarantinedTaskDef struct {
+	ProjectID     string `json:"project_id"`
+	TaskID        string `json:"task_id"`
+	TaskFailures  int    `json:"task_failures"`
+	QuarantinedAt string `json:"quarantined_at"`
+	Remediation   string `json:"remediation"`
 }
 
 // ProjectStats splits the registered Projects into the ones the daemon serves
@@ -83,9 +99,7 @@ type ProjectStats struct {
 // collectStats gathers the ops stats. db is the read-only store, nil when
 // there is none to read (storeReason says why).
 func collectStats(ctx context.Context, o *Options, db *store.Store, storeReason string, now time.Time) Stats {
-	stats := Stats{
-		Backoff: BackoffStats{Note: "failure backoff is held in the daemon's memory and cannot be read from outside it; owed_fires.by_reason.backoff counts the fires waiting on it"},
-	}
+	stats := Stats{}
 	unavailable := func(key, reason string) {
 		if stats.Unavailable == nil {
 			stats.Unavailable = map[string]string{}
@@ -174,6 +188,33 @@ func collectStats(ctx context.Context, o *Options, db *store.Store, storeReason 
 		unavailable("owed_fires", err.Error())
 	} else {
 		stats.OwedFires = newCountStats(counts)
+	}
+	// The store is opened read-only and never migrated here, so one from
+	// before schema v5 has no streak table: both stats are then unavailable.
+	if states, err := db.ListTaskFailureStates(ctx, ""); err != nil {
+		unavailable("backoff", err.Error())
+		unavailable("quarantined", err.Error())
+	} else {
+		backingOff := 0
+		quarantined := &QuarantineStats{TaskDefs: []QuarantinedTaskDef{}}
+		for i := range states {
+			st := &states[i]
+			switch {
+			case st.Quarantined():
+				quarantined.TaskDefs = append(quarantined.TaskDefs, QuarantinedTaskDef{
+					ProjectID:     st.ProjectID,
+					TaskID:        st.TaskID,
+					TaskFailures:  st.TaskFailures,
+					QuarantinedAt: st.QuarantinedAt.UTC().Format(time.RFC3339),
+					Remediation:   daemon.UnquarantineCommand(st.ProjectID, st.TaskID),
+				})
+			case now.Before(daemon.NextEligible(st.ConsecutiveFailures, st.LastFailureAt)):
+				backingOff++
+			}
+		}
+		quarantined.Total = len(quarantined.TaskDefs)
+		stats.Backoff.TaskDefs = &backingOff
+		stats.Quarantined = quarantined
 	}
 	return stats
 }

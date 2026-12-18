@@ -468,6 +468,29 @@ func TestDiagnoseStatsAgainstSeededStore(t *testing.T) {
 		if err := db.UpsertOwedFire(ctx, "demo", "cron", "a", "backoff", testNow); err != nil {
 			t.Fatalf("owed fire: %v", err)
 		}
+		// Streaks: "flaky" failed twice a minute ago (2-minute window, still
+		// backing off), "stale" failed once an hour ago (window long over),
+		// "broken" is quarantined.
+		for _, streak := range []struct {
+			taskID   string
+			failures int
+			at       time.Time
+			after    int
+		}{
+			{"flaky", 2, testNow.Add(-time.Minute), 8},
+			{"stale", 1, testNow.Add(-time.Hour), 8},
+			{"broken", 2, testNow.Add(-30 * time.Minute), 2},
+		} {
+			for range streak.failures {
+				id := reserveRun(t, db, streak.taskID, streak.at.Add(-time.Minute))
+				if _, err := db.MarkRunTerminalWithStreak(ctx, &store.RunTerminalInput{
+					RunID: id, State: model.RunFailed, CompletedAt: streak.at, ErrorMessage: "boom",
+					FailureReason: "exit_nonzero", TaskFailure: true, QuarantineAfter: streak.after,
+				}); err != nil {
+					t.Fatalf("fail %s: %v", streak.taskID, err)
+				}
+			}
+		}
 	})
 
 	report := Diagnose(ctx, baseOptions(t))
@@ -490,14 +513,18 @@ func TestDiagnoseStatsAgainstSeededStore(t *testing.T) {
 		t.Errorf("runs = %+v", runs)
 	}
 	failures := stats.Failures24h
-	if failures == nil || failures.Total != 2 || failures.ByReason["exit_nonzero"] != 1 || failures.ByReason["timed_out"] != 1 {
+	if failures == nil || failures.Total != 7 || failures.ByReason["exit_nonzero"] != 6 || failures.ByReason["timed_out"] != 1 {
 		t.Errorf("failures_24h = %+v", failures)
 	}
 	if owed := stats.OwedFires; owed == nil || owed.Total != 1 || owed.ByReason["backoff"] != 1 {
 		t.Errorf("owed_fires = %+v", owed)
 	}
-	if stats.Backoff.TaskDefs != nil || stats.Backoff.Note == "" {
-		t.Errorf("backoff must be null with a note until it is persisted, got %+v", stats.Backoff)
+	if stats.Backoff.TaskDefs == nil || *stats.Backoff.TaskDefs != 1 {
+		t.Errorf("backoff = %+v, want exactly the one TaskDef still inside its window", stats.Backoff)
+	}
+	if q := stats.Quarantined; q == nil || q.Total != 1 || len(q.TaskDefs) != 1 || q.TaskDefs[0].TaskID != "broken" ||
+		q.TaskDefs[0].TaskFailures != 2 || !strings.Contains(q.TaskDefs[0].Remediation, "auto watch task unquarantine") {
+		t.Errorf("quarantined = %+v, want the broken TaskDef with its remediation", q)
 	}
 	if projects := stats.Projects; projects == nil || projects.Registered != 2 || projects.Usable != 1 || projects.Skipped != 1 {
 		t.Errorf("projects = %+v", projects)

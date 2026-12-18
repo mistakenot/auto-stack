@@ -6,6 +6,10 @@ const (
 	TypeWatchTaskStarted   = "watch.task.started"
 	TypeWatchTaskCompleted = "watch.task.completed"
 	TypeWatchTaskFailed    = "watch.task.failed"
+	// TypeWatchTaskQuarantined is emitted once, by the failure that tips a
+	// TaskDef's consecutive-failure streak into quarantine. It carries the run
+	// that tipped it; message names the remediation.
+	TypeWatchTaskQuarantined = "watch.task.quarantined"
 )
 
 // WatchTaskData is the data-plane task lifecycle payload per §6.5.
