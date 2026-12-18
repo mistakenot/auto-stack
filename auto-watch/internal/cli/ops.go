@@ -99,6 +99,15 @@ func newStartCmd(application *app.App) *cobra.Command {
 				return &ExitError{Code: 1, Err: errors.New("fatal preflight check failed; cannot start daemon")}
 			}
 
+			// The store's instance id scopes every session this daemon starts,
+			// lists and stops. A file that cannot be read, is malformed or cannot
+			// be created stops the start here (doctor reports the same condition
+			// as instance_id): running on with a fresh id would disown sessions
+			// already running, and running with none would start no run at all.
+			if _, err := db.InstanceID(); err != nil {
+				return &ExitError{Code: 1, Err: err}
+			}
+
 			hub := bus.NewHub()
 			service := daemon.New(db, application.Backends, cmd.OutOrStdout(), application.Now, hub)
 			service.SetRetentionDays(retentionDays)

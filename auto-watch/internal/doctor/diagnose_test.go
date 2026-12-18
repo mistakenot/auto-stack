@@ -580,3 +580,33 @@ func TestDiagnoseStartBlockedWithoutDaemon(t *testing.T) {
 		t.Errorf("with no store the stats must say so, got %+v", report.Stats.Unavailable)
 	}
 }
+
+// TestCheckInstanceID: the doctor reads the store's instance id file without
+// creating it. Not generated yet and well-formed are ok; malformed fails and
+// names the file.
+func TestCheckInstanceID(t *testing.T) {
+	doctorHome(t)
+	dbPath, _ := config.DBPath()
+	file := store.InstanceIDPath(dbPath)
+
+	if check := checkInstanceID(); check.Status != "ok" || !strings.Contains(check.Message, "not generated yet") {
+		t.Fatalf("no file: got %+v", check)
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("the doctor must not create the instance id file, stat err=%v", err)
+	}
+
+	writeFile(t, file, "0123456789abcdef\n")
+	if check := checkInstanceID(); check.Status != "ok" || !strings.Contains(check.Message, "0123456789abcdef") {
+		t.Fatalf("valid file: got %+v", check)
+	}
+
+	writeFile(t, file, "garbage\n")
+	check := checkInstanceID()
+	if check.Status != "fail" || !strings.Contains(check.Message, file) || !strings.Contains(check.Remediation, file) {
+		t.Fatalf("malformed file: got %+v", check)
+	}
+	if report := Diagnose(context.Background(), baseOptions(t)); findCheck(t, report.Checks, "instance_id").Status != "fail" || report.Status != "fail" {
+		t.Fatalf("Diagnose must carry the failing instance_id check, status=%s", report.Status)
+	}
+}

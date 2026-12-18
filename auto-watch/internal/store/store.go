@@ -2,13 +2,17 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mistakenot/auto-watch/internal/model"
@@ -18,7 +22,11 @@ import (
 var ErrActiveRunExists = errors.New("active run already exists")
 
 type Store struct {
-	db *sql.DB
+	db   *sql.DB
+	path string
+
+	instanceMu sync.Mutex
+	instanceID string
 }
 
 type ReserveRunInput struct {
@@ -86,7 +94,95 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite db: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, path: path}, nil
+}
+
+// instanceIDPattern is the exact format of a stored instance id.
+var instanceIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// InstanceIDPath is the file holding the instance id of the store at dbPath: a
+// sidecar beside the database (and so beside the heartbeat), not a column.
+func InstanceIDPath(dbPath string) string {
+	return dbPath + ".instance-id"
+}
+
+// ReadInstanceID reads the instance id of the store at dbPath without creating
+// it. The bool is false, with a nil error, when no id has been generated yet. A
+// file that exists but cannot be read, or does not hold a well-formed id, is an
+// error naming the fix: it is never replaced by a new id, because sessions
+// already running carry the old one. `auto watch start` and `auto watch doctor`
+// both judge the file through this one function.
+func ReadInstanceID(dbPath string) (string, bool, error) {
+	path := InstanceIDPath(dbPath)
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("cannot read the watch instance id file %s: %w; make it readable by the user that runs the daemon", path, err)
+	}
+	id := strings.TrimSpace(string(data))
+	if !instanceIDPattern.MatchString(id) {
+		return "", false, fmt.Errorf("the watch instance id file %s is malformed (want 16 hex characters); restore it, or delete it so auto watch start generates a new id (sessions started under the old id are then left running, untracked)", path)
+	}
+	return id, true, nil
+}
+
+// InstanceID returns this store's stable instance id, generating and persisting
+// it on first use. It is what tells one daemon's Backend sessions from those of
+// another daemon that has a different store but knows the same Project. The id
+// lives in a sidecar file beside the database, so it needs no schema change;
+// it is created without clobbering (temp file + link), so two processes that
+// race on first use agree on one id.
+func (s *Store) InstanceID() (string, error) {
+	s.instanceMu.Lock()
+	defer s.instanceMu.Unlock()
+	if s.instanceID != "" {
+		return s.instanceID, nil
+	}
+	if s.path == "" {
+		return "", errors.New("this store was opened read-only and has no instance id of its own; use ReadInstanceID")
+	}
+	path := InstanceIDPath(s.path)
+	id, ok, err := ReadInstanceID(s.path)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		s.instanceID = id
+		return id, nil
+	}
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate instance id: %w", err)
+	}
+	cannotCreate := "cannot create the watch instance id file " + path + ": %w; make " + filepath.Dir(path) + " writable by the user that runs the daemon"
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".instance-id-*")
+	if err != nil {
+		return "", fmt.Errorf(cannotCreate, err)
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	_, werr := tmp.WriteString(hex.EncodeToString(raw[:]) + "\n")
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		return "", fmt.Errorf(cannotCreate, werr)
+	}
+	// Link fails if another process got there first; either way the file at
+	// path is now the one id everybody reads.
+	if err := os.Link(tmp.Name(), path); err != nil && !os.IsExist(err) {
+		return "", fmt.Errorf(cannotCreate, err)
+	}
+	id, ok, err = ReadInstanceID(s.path)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf(cannotCreate, os.ErrNotExist)
+	}
+	s.instanceID = id
+	return id, nil
 }
 
 func (s *Store) Close() error {
@@ -318,6 +414,45 @@ func (s *Store) GetRun(ctx context.Context, id int64) (model.RunRecord, error) {
 		backend, backend_target, deadline_at, failure_reason, agent_session_id
 	FROM runs WHERE id = ?`, id)
 	return scanRun(row)
+}
+
+// RunIntent is what a run is about to do, recorded on its pending row before
+// any effect (worktree, Backend.Start) exists, so a crash mid-start leaves a
+// row that names everything recovery has to clean up.
+type RunIntent struct {
+	SessionName    string
+	RuntimeDir     string
+	OutputPath     string
+	ExitPath       string
+	WorktreePath   string
+	Branch         string
+	Backend        string
+	AgentSessionID string
+}
+
+// RecordRunIntent writes a pending run's intended session name, paths, worktree
+// and Backend without changing its state. It uses only existing run columns.
+// The `AND state = 'pending'` guard makes it a no-op on a run another writer
+// already finished.
+func (s *Store) RecordRunIntent(ctx context.Context, id int64, intent *RunIntent) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE runs
+	SET session_name = ?, runtime_dir = ?, output_path = ?, exit_path = ?, worktree_path = ?, branch = ?,
+		backend = ?, agent_session_id = ?
+	WHERE id = ? AND state = 'pending'`,
+		nullIfEmpty(intent.SessionName),
+		nullIfEmpty(intent.RuntimeDir),
+		nullIfEmpty(intent.OutputPath),
+		nullIfEmpty(intent.ExitPath),
+		nullIfEmpty(intent.WorktreePath),
+		nullIfEmpty(intent.Branch),
+		nullIfEmpty(intent.Backend),
+		nullIfEmpty(intent.AgentSessionID),
+		id,
+	)
+	if err != nil {
+		return fmt.Errorf("record run intent: %w", err)
+	}
+	return nil
 }
 
 // UpdateRunStarted moves a reserved (pending) run to running and records its
