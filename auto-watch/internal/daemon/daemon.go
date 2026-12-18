@@ -624,7 +624,9 @@ func (s *Service) Reap(ctx context.Context) error {
 // cleanupPendingStart ends whatever a pending run's interrupted start left
 // behind: the session started under the run's name (found with Backend.Find, so
 // it works even when the Binding was never saved) and the worktree the row
-// names. It reports false when the session could not be confirmed gone (Find or
+// names. Only a session tagged with this daemon's own instance is stopped: run
+// names repeat across stores, so a same-named session of another daemon, or an
+// untagged one from an older build, is left alone. It reports false when the session could not be confirmed gone (Find or
 // Stop failed); the caller then leaves the run pending. A worktree that cannot
 // be removed does not hold the run back: it is warned about and left to the
 // TTL sweep. The returned error is a store failure only. Callers hold
@@ -647,7 +649,12 @@ func (s *Service) cleanupPendingStart(ctx context.Context, run *model.RunRecord)
 			return false, err
 		}
 	} else {
-		binding, found, err := b.Find(ctx, name)
+		owner, err := s.sessionOwner(run.ProjectID)
+		var binding backend.Binding
+		found := false
+		if err == nil {
+			binding, found, err = findOwnSession(ctx, b, name, owner)
+		}
 		if err == nil && found {
 			err = b.Stop(ctx, binding)
 		}
@@ -696,8 +703,43 @@ func (s *Service) cleanupPendingStart(ctx context.Context, run *model.RunRecord)
 	return true, nil
 }
 
-// ReconcileOrphans ends every session a Backend holds for a known Project that
-// no active run row points at, and logs each as orphan_session_stopped. It is
+// sessionOwner is the StartSpec.Owner a run of projectID is started with, and
+// so the owner this daemon lists by: the Project id scoped to this store's
+// instance id ("<project>@<instance>"). The daemon lock is per store, so two
+// daemons with different stores can know the same Project and share one
+// manager; the instance keeps each to its own sessions. A session tagged by an
+// older build (bare Project id) matches no instance and is left alone.
+func (s *Service) sessionOwner(projectID string) (string, error) {
+	instance, err := s.Store.InstanceID()
+	if err != nil {
+		return "", fmt.Errorf("resolve watch instance id: %w", err)
+	}
+	return projectID + "@" + instance, nil
+}
+
+// findOwnSession is Backend.Find restricted to this daemon's sessions: the
+// session named name counts only if the manager also lists it under owner. Run
+// names repeat across stores (run ids restart at 1), so a bare Find could hand
+// back another daemon's session.
+func findOwnSession(ctx context.Context, b backend.Backend, name, owner string) (backend.Binding, bool, error) {
+	binding, found, err := b.Find(ctx, name)
+	if err != nil || !found {
+		return backend.Binding{}, false, err
+	}
+	held, err := b.List(ctx, owner)
+	if err != nil {
+		return backend.Binding{}, false, err
+	}
+	if slices.Contains(held, binding) {
+		return binding, true, nil
+	}
+	return backend.Binding{}, false, nil
+}
+
+// ReconcileOrphans ends every session this daemon started (tagged with its own
+// store's instance id, see sessionOwner) for a known Project that no active run
+// row points at, and logs each as orphan_session_stopped. A session of another
+// daemon instance, or one with no instance in its tag, is never touched. It is
 // the startup reconcile: Tick runs it until one pass completes cleanly, so a
 // session left by a previous daemon life (a crash mid-start, a failed store
 // write) does not run on unseen.
@@ -716,10 +758,23 @@ func (s *Service) ReconcileOrphans(ctx context.Context) error {
 		return nil
 	}
 	now := s.Now()
-	warn := func(message string, meta map[string]any) error {
+	// An incomplete pass is retried every tick, so each distinct warning is
+	// logged once, not once per tick. dispatchMu is held: the map is used
+	// directly (warningSeen would take the lock again).
+	warn := func(projectID, message string, meta map[string]any) error {
+		key := fmt.Sprintf("reconcile:%s:%s:%v:%v:%v", projectID, message, meta["backend"], meta["target"], meta["error"])
+		if s.configWarningsSeen[key] {
+			return nil
+		}
+		s.configWarningsSeen[key] = true
 		return s.logEvent(ctx, &store.EventInput{
-			Timestamp: now, Level: "warn", EventType: "system_warning", Message: message, Metadata: meta,
+			Timestamp: now, Level: "warn", EventType: "system_warning", ProjectID: projectID, Message: message, Metadata: meta,
 		})
+	}
+	if _, err := s.sessionOwner(""); err != nil {
+		// Without an instance id nothing can be told apart from another
+		// daemon's sessions, so nothing is listed or stopped.
+		return warn("", "orphan reconcile skipped: no instance id", map[string]any{"error": err.Error()})
 	}
 
 	owners := map[string]struct{}{}
@@ -757,14 +812,12 @@ func (s *Service) ReconcileOrphans(ctx context.Context) error {
 			if !ok {
 				continue
 			}
-			binding, found, err := b.Find(ctx, name)
+			owner, _ := s.sessionOwner(run.ProjectID)
+			binding, found, err := findOwnSession(ctx, b, name, owner)
 			if err != nil {
 				// Unknown whether this pending run holds a session: stop nothing
 				// this pass rather than risk ending it; the next tick retries.
-				if logErr := warn("orphan reconcile could not look up a pending run's session", map[string]any{"backend": b.Name(), "run_id": run.ID, "error": err.Error()}); logErr != nil {
-					return logErr
-				}
-				return nil
+				return warn(run.ProjectID, "orphan reconcile could not look up a pending run's session", map[string]any{"backend": b.Name(), "run_id": run.ID, "error": err.Error()})
 			}
 			if found {
 				claimed[claim{binding.Manager, binding.Target}] = struct{}{}
@@ -779,11 +832,15 @@ func (s *Service) ReconcileOrphans(ctx context.Context) error {
 	sort.Strings(ownerIDs)
 	for _, backendName := range s.Backends.Names() {
 		b, _ := s.Backends.Get(backendName)
-		for _, owner := range ownerIDs {
+		for _, projectID := range ownerIDs {
+			// Only sessions tagged with this daemon's own instance are listed, so
+			// another daemon's sessions for the same Project, and untagged ones
+			// from an older build, are never seen here, let alone stopped.
+			owner, _ := s.sessionOwner(projectID)
 			held, err := b.List(ctx, owner)
 			if err != nil {
 				clean = false
-				if logErr := warn("orphan reconcile could not list a backend's sessions", map[string]any{"backend": backendName, "project_id": owner, "error": err.Error()}); logErr != nil {
+				if logErr := warn(projectID, "orphan reconcile could not list a backend's sessions", map[string]any{"backend": backendName, "error": err.Error()}); logErr != nil {
 					return logErr
 				}
 				break
@@ -796,16 +853,13 @@ func (s *Service) ReconcileOrphans(ctx context.Context) error {
 				if err := b.Stop(ctx, binding); err != nil {
 					clean = false
 					meta["error"] = err.Error()
-					if logErr := s.logEvent(ctx, &store.EventInput{
-						Timestamp: now, Level: "warn", EventType: "system_warning", ProjectID: owner,
-						Message: fmt.Sprintf("orphan session %s could not be stopped", binding.Target), Metadata: meta,
-					}); logErr != nil {
+					if logErr := warn(projectID, "orphan session could not be stopped", meta); logErr != nil {
 						return logErr
 					}
 					continue
 				}
 				if logErr := s.logEvent(ctx, &store.EventInput{
-					Timestamp: now, Level: "warn", EventType: "orphan_session_stopped", ProjectID: owner,
+					Timestamp: now, Level: "warn", EventType: "orphan_session_stopped", ProjectID: projectID,
 					Message: fmt.Sprintf("stopped orphan session %s: no active run points at it", binding.Target), Metadata: meta,
 				}); logErr != nil {
 					return logErr
@@ -1801,6 +1855,10 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	if !ok {
 		return s.failRun(ctx, &run, "", fmt.Errorf("unknown backend %q", backendName))
 	}
+	owner, err := s.sessionOwner(run.ProjectID)
+	if err != nil {
+		return s.failRun(ctx, &run, "", err)
+	}
 
 	// Intent before effect: the row names the session, the paths and the
 	// worktree before any of them exists, so a crash at any later point leaves
@@ -1820,11 +1878,11 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	}
 	s.crashPoint(CrashAfterIntent)
 
-	// A session already running under this run's name is this run's own earlier
-	// start (run ids are never reused), so a repeated start adopts it rather
-	// than launching the work a second time. A Find error is not fatal: Start
-	// gives its own verdict.
-	binding, adopted, _ := b.Find(ctx, sessionName)
+	// A session of this daemon already running under this run's name is this
+	// run's own earlier start (run ids are never reused), so a repeated start
+	// adopts it rather than launching the work a second time. A lookup error is
+	// not fatal: Start gives its own verdict.
+	binding, adopted, _ := findOwnSession(ctx, b, sessionName, owner)
 	var startErr error
 	if !adopted {
 		switch task.Type {
@@ -1885,7 +1943,7 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 			WorkDir:        workDir,
 			LaunchScript:   launchScript,
 			RunDir:         runDir,
-			Owner:          run.ProjectID,
+			Owner:          owner,
 			ProjectPath:    run.ProjectPath,
 			Label:          fmt.Sprintf("%s #%d", run.TaskID, run.ID),
 			AgentSessionID: agentSessionID,

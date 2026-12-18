@@ -2,13 +2,17 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mistakenot/auto-watch/internal/model"
@@ -18,7 +22,11 @@ import (
 var ErrActiveRunExists = errors.New("active run already exists")
 
 type Store struct {
-	db *sql.DB
+	db   *sql.DB
+	path string
+
+	instanceMu sync.Mutex
+	instanceID string
 }
 
 type ReserveRunInput struct {
@@ -86,7 +94,77 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite db: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, path: path}, nil
+}
+
+// instanceIDPattern is the exact format of a stored instance id.
+var instanceIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// InstanceIDPath is the file holding the instance id of the store at dbPath: a
+// sidecar beside the database (and so beside the heartbeat), not a column.
+func InstanceIDPath(dbPath string) string {
+	return dbPath + ".instance-id"
+}
+
+// InstanceID returns this store's stable instance id, generating and persisting
+// it on first use. It is what tells one daemon's Backend sessions from those of
+// another daemon that has a different store but knows the same Project. The id
+// lives in a sidecar file beside the database, so it needs no schema change;
+// it is created without clobbering (temp file + link), so two processes that
+// race on first use agree on one id.
+func (s *Store) InstanceID() (string, error) {
+	s.instanceMu.Lock()
+	defer s.instanceMu.Unlock()
+	if s.instanceID != "" {
+		return s.instanceID, nil
+	}
+	path := InstanceIDPath(s.path)
+	read := func() (string, error) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		id := strings.TrimSpace(string(data))
+		if !instanceIDPattern.MatchString(id) {
+			return "", fmt.Errorf("instance id file %s is malformed; delete it and restart the daemon to generate a new one", path)
+		}
+		return id, nil
+	}
+	id, err := read()
+	if err == nil {
+		s.instanceID = id
+		return id, nil
+	}
+	if !os.IsNotExist(err) {
+		return "", err
+	}
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate instance id: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".instance-id-*")
+	if err != nil {
+		return "", fmt.Errorf("write instance id: %w", err)
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	_, werr := tmp.WriteString(hex.EncodeToString(raw[:]) + "\n")
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		return "", fmt.Errorf("write instance id: %w", werr)
+	}
+	// Link fails if another process got there first; either way the file at
+	// path is now the one id everybody reads.
+	if err := os.Link(tmp.Name(), path); err != nil && !os.IsExist(err) {
+		return "", fmt.Errorf("write instance id: %w", err)
+	}
+	id, err = read()
+	if err != nil {
+		return "", err
+	}
+	s.instanceID = id
+	return id, nil
 }
 
 func (s *Store) Close() error {

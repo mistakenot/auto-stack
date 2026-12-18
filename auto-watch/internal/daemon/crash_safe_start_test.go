@@ -93,6 +93,17 @@ func claudeReserveInput(repo string, now time.Time) *store.ReserveRunInput {
 	}
 }
 
+// ownerOf is the owner tag the daemon over db starts and lists a Project's
+// sessions under: the Project id scoped to the store's instance id.
+func ownerOf(t *testing.T, db *store.Store, projectID string) string {
+	t.Helper()
+	id, err := db.InstanceID()
+	if err != nil {
+		t.Fatalf("InstanceID: %v", err)
+	}
+	return projectID + "@" + id
+}
+
 func eventCount(t *testing.T, db *store.Store, eventType string) int {
 	t.Helper()
 	n, err := db.CountEventsByType(context.Background(), eventType)
@@ -129,7 +140,7 @@ func assertNoOrphan(t *testing.T, db *store.Store, b backend.Backend, repo strin
 	if runs[0].State != model.RunFailed {
 		t.Fatalf("run state = %s, want failed", runs[0].State)
 	}
-	held, err := b.List(ctx, "demo")
+	held, err := b.List(ctx, ownerOf(t, db, "demo"))
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -253,7 +264,7 @@ func TestStartWorkerIsSafeToRepeat(t *testing.T) {
 			if got := fake.StartCount(); got != 1 {
 				t.Fatalf("Start called %d times across both attempts, want 1", got)
 			}
-			if held, _ := fake.List(ctx, "demo"); len(held) != 1 || held[0].Target != run.BackendTarget {
+			if held, _ := fake.List(ctx, ownerOf(t, db, "demo")); len(held) != 1 || held[0].Target != run.BackendTarget {
 				t.Fatalf("held sessions = %v, want only the run's %q", held, run.BackendTarget)
 			}
 			if n := worktreeCount(t, repo); n != 2 {
@@ -303,42 +314,50 @@ func TestPendingRunKeptWhileSessionCannotBeStopped(t *testing.T) {
 	if got := getRun(t, db, runID).State; got != model.RunFailed {
 		t.Fatalf("run state once Stop succeeds = %s, want failed", got)
 	}
-	if held, _ := fake.List(ctx, "demo"); len(held) != 0 {
+	if held, _ := fake.List(ctx, ownerOf(t, db, "demo")); len(held) != 0 {
 		t.Fatalf("session left after the run was failed: %v", held)
 	}
 }
 
-// TestReconcileOrphansStopsUnownedSessions: on startup a session the Backend
-// holds for a Project with no active run pointing at it is ended and logged,
-// while a running run's session is left alone. The pass happens once.
+// TestReconcileOrphansStopsUnownedSessions: on startup a session this daemon
+// instance started for a Project, with no active run pointing at it, is ended
+// and logged, while a running run's session is left alone. Sessions that are
+// not this instance's are never touched: one tagged by an older build (bare
+// Project id), one of another instance, one of a Project no run names. The pass
+// happens once.
 func TestReconcileOrphansStopsUnownedSessions(t *testing.T) {
 	db := newTestStore(t)
 	ctx := context.Background()
 	clk := newClock()
 	fake := &backendtest.Fake{}
 	registry := backend.NewRegistry(fake)
+	owner := ownerOf(t, db, "demo")
 
-	// A live run, and a session of the same Project no run row points at.
 	runID := dispatchBash(t, daemon.New(db, registry, nil, clk.now, nil), t.TempDir(), clk, model.TaskDef{Type: "bash", Command: "sleep 300"})
 	live := getRun(t, db, runID).BackendTarget
-	if _, err := fake.Start(ctx, &backend.StartSpec{Name: "autowatch-run-999--gone", Owner: "demo"}); err != nil {
-		t.Fatalf("seed orphan: %v", err)
+	seed := func(name, owner string) {
+		t.Helper()
+		if _, err := fake.Start(ctx, &backend.StartSpec{Name: name, Owner: owner}); err != nil {
+			t.Fatalf("seed %s: %v", name, err)
+		}
 	}
-	// Another Project's session is not this reconcile's to judge: no run names it.
-	if _, err := fake.Start(ctx, &backend.StartSpec{Name: "autowatch-run-5--other", Owner: "elsewhere"}); err != nil {
-		t.Fatalf("seed foreign: %v", err)
-	}
+	seed("autowatch-run-999--gone", owner)                      // ours, no row: the orphan
+	seed("autowatch-run-7--legacy", "demo")                     // older build: no instance in the tag
+	seed("autowatch-run-8--theirs", "demo@00000000deadbeef")    // another instance, same Project
+	seed("autowatch-run-5--other", ownerOf(t, db, "elsewhere")) // a Project no run names
 
 	svc := daemon.New(db, registry, nil, clk.now, nil)
 	if err := svc.ReconcileOrphans(ctx); err != nil {
 		t.Fatalf("ReconcileOrphans: %v", err)
 	}
-	held, _ := fake.List(ctx, "demo")
+	held, _ := fake.List(ctx, owner)
 	if len(held) != 1 || held[0].Target != live {
 		t.Fatalf("held after reconcile = %v, want only the live run's %q", held, live)
 	}
-	if other, _ := fake.List(ctx, "elsewhere"); len(other) != 1 {
-		t.Fatalf("an unknown Project's session was touched: %v", other)
+	for _, o := range []string{"demo", "demo@00000000deadbeef", ownerOf(t, db, "elsewhere")} {
+		if kept, _ := fake.List(ctx, o); len(kept) != 1 {
+			t.Fatalf("a session owned by %q was touched: %v", o, kept)
+		}
 	}
 	if n := eventCount(t, db, "orphan_session_stopped"); n != 1 {
 		t.Fatalf("orphan_session_stopped events = %d, want 1", n)
@@ -349,9 +368,7 @@ func TestReconcileOrphansStopsUnownedSessions(t *testing.T) {
 
 	// Once reconciled, later passes do nothing.
 	stops := fake.StopCount()
-	if _, err := fake.Start(ctx, &backend.StartSpec{Name: "autowatch-run-998--later", Owner: "demo"}); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
+	seed("autowatch-run-998--later", owner)
 	if err := svc.ReconcileOrphans(ctx); err != nil {
 		t.Fatalf("ReconcileOrphans again: %v", err)
 	}
@@ -360,32 +377,102 @@ func TestReconcileOrphansStopsUnownedSessions(t *testing.T) {
 	}
 }
 
+// TestReconcileLeavesAnotherDaemonsSessionsAlone: two daemons with two stores
+// know the same Project id and share one Backend. The second's startup
+// reconcile and pending reap stop nothing of the first's, even though its own
+// store has no row for those sessions and its run ids collide with the first's.
+func TestReconcileLeavesAnotherDaemonsSessionsAlone(t *testing.T) {
+	ctx := context.Background()
+	clk := newClock()
+	fake := &backendtest.Fake{}
+	registry := backend.NewRegistry(fake)
+	task := model.TaskDef{Type: "bash", Command: "sleep 300"}
+
+	first := newTestStore(t)
+	second := openCrashStore(t)
+	if ownerOf(t, first, "demo") == ownerOf(t, second, "demo") {
+		t.Fatalf("two stores share one instance id")
+	}
+
+	// The first daemon has a healthy running run: run 1 of Project demo.
+	firstSvc := daemon.New(first, registry, nil, clk.now, nil)
+	firstRun := dispatchBash(t, firstSvc, t.TempDir(), clk, task)
+	firstTarget := getRun(t, first, firstRun).BackendTarget
+
+	// The second daemon's own run 1 of the same TaskDef died right after
+	// reserve: same run name as the first's live session, no session of its own.
+	secondRun := crashDispatch(t, daemon.New(second, registry, nil, clk.now, nil), second, daemon.CrashAfterReserve, bashReserveInput(t.TempDir(), clk.now()), task)
+	if secondRun != firstRun {
+		t.Fatalf("test needs colliding run ids, got %d and %d", firstRun, secondRun)
+	}
+
+	secondSvc := daemon.New(second, registry, nil, clk.now, nil)
+	if err := secondSvc.ReconcileOrphans(ctx); err != nil {
+		t.Fatalf("second ReconcileOrphans: %v", err)
+	}
+	clk.advance(6 * time.Minute)
+	if err := secondSvc.Reap(ctx); err != nil {
+		t.Fatalf("second Reap: %v", err)
+	}
+	if got := fake.StopCount(); got != 0 {
+		t.Fatalf("the second daemon stopped %d session(s); none were its own", got)
+	}
+	if held, _ := fake.List(ctx, ownerOf(t, first, "demo")); len(held) != 1 || held[0].Target != firstTarget {
+		t.Fatalf("first daemon's sessions after the second's recovery = %v, want %q untouched", held, firstTarget)
+	}
+	if got := getRun(t, second, secondRun).State; got != model.RunFailed {
+		t.Fatalf("second daemon's own pending run = %s, want failed", got)
+	}
+	for _, db := range []*store.Store{first, second} {
+		if n := eventCount(t, db, "orphan_session_stopped") + eventCount(t, db, "pending_session_stopped"); n != 0 {
+			t.Fatalf("%d sessions reported stopped, want none", n)
+		}
+	}
+	// The first daemon still sees its run alive, and its own reconcile keeps it.
+	if err := firstSvc.ReconcileOrphans(ctx); err != nil {
+		t.Fatalf("first ReconcileOrphans: %v", err)
+	}
+	if err := firstSvc.Reap(ctx); err != nil {
+		t.Fatalf("first Reap: %v", err)
+	}
+	if got := getRun(t, first, firstRun).State; got != model.RunRunning {
+		t.Fatalf("first daemon's run = %s, want running", got)
+	}
+}
+
 // TestReconcileOrphansRetriesAfterListFailure: a Backend that cannot be listed
-// leaves the reconcile incomplete, so the next tick tries again.
+// leaves the reconcile incomplete, so the next tick tries again; the warning
+// for the same failure is logged once, not on every tick.
 func TestReconcileOrphansRetriesAfterListFailure(t *testing.T) {
 	db := newTestStore(t)
 	ctx := context.Background()
 	clk := newClock()
 	fake := &backendtest.Fake{}
 	registry := backend.NewRegistry(fake)
+	owner := ownerOf(t, db, "demo")
 	runID := dispatchBash(t, daemon.New(db, registry, nil, clk.now, nil), t.TempDir(), clk, model.TaskDef{Type: "bash", Command: "sleep 300"})
-	if _, err := fake.Start(ctx, &backend.StartSpec{Name: "autowatch-run-999--gone", Owner: "demo"}); err != nil {
+	if _, err := fake.Start(ctx, &backend.StartSpec{Name: "autowatch-run-999--gone", Owner: owner}); err != nil {
 		t.Fatalf("seed orphan: %v", err)
 	}
 
 	svc := daemon.New(db, registry, nil, clk.now, nil)
 	fake.SetListErr(errors.New("manager down"))
-	if err := svc.ReconcileOrphans(ctx); err != nil {
-		t.Fatalf("ReconcileOrphans must contain a List failure, got %v", err)
+	for range 3 {
+		if err := svc.ReconcileOrphans(ctx); err != nil {
+			t.Fatalf("ReconcileOrphans must contain a List failure, got %v", err)
+		}
+	}
+	if n := eventCount(t, db, "system_warning"); n != 1 {
+		t.Fatalf("system_warning events after 3 incomplete passes = %d, want 1", n)
 	}
 	fake.SetListErr(nil)
-	if held, _ := fake.List(ctx, "demo"); len(held) != 2 {
+	if held, _ := fake.List(ctx, owner); len(held) != 2 {
 		t.Fatalf("held = %v, want both sessions untouched while List fails", held)
 	}
 	if err := svc.ReconcileOrphans(ctx); err != nil {
 		t.Fatalf("ReconcileOrphans: %v", err)
 	}
-	held, _ := fake.List(ctx, "demo")
+	held, _ := fake.List(ctx, owner)
 	if len(held) != 1 || held[0].Target != getRun(t, db, runID).BackendTarget {
 		t.Fatalf("held after retry = %v, want only the live run's session", held)
 	}
@@ -428,7 +515,7 @@ func TestCrashAfterSessionStartRealTmux(t *testing.T) {
 	if _, found, err := tm.Find(ctx, name); err != nil || found {
 		t.Fatalf("session survived the pending reap (found=%v err=%v)", found, err)
 	}
-	if held, err := tm.List(ctx, "demo"); err != nil || len(held) != 0 {
+	if held, err := tm.List(ctx, ownerOf(t, db, "demo")); err != nil || len(held) != 0 {
 		t.Fatalf("tmux still holds sessions for the Project: %v (err=%v)", held, err)
 	}
 	if got := getRun(t, db, runID).State; got != model.RunFailed {
