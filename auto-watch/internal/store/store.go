@@ -320,6 +320,45 @@ func (s *Store) GetRun(ctx context.Context, id int64) (model.RunRecord, error) {
 	return scanRun(row)
 }
 
+// RunIntent is what a run is about to do, recorded on its pending row before
+// any effect (worktree, Backend.Start) exists, so a crash mid-start leaves a
+// row that names everything recovery has to clean up.
+type RunIntent struct {
+	SessionName    string
+	RuntimeDir     string
+	OutputPath     string
+	ExitPath       string
+	WorktreePath   string
+	Branch         string
+	Backend        string
+	AgentSessionID string
+}
+
+// RecordRunIntent writes a pending run's intended session name, paths, worktree
+// and Backend without changing its state. It uses only existing run columns.
+// The `AND state = 'pending'` guard makes it a no-op on a run another writer
+// already finished.
+func (s *Store) RecordRunIntent(ctx context.Context, id int64, intent *RunIntent) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE runs
+	SET session_name = ?, runtime_dir = ?, output_path = ?, exit_path = ?, worktree_path = ?, branch = ?,
+		backend = ?, agent_session_id = ?
+	WHERE id = ? AND state = 'pending'`,
+		nullIfEmpty(intent.SessionName),
+		nullIfEmpty(intent.RuntimeDir),
+		nullIfEmpty(intent.OutputPath),
+		nullIfEmpty(intent.ExitPath),
+		nullIfEmpty(intent.WorktreePath),
+		nullIfEmpty(intent.Branch),
+		nullIfEmpty(intent.Backend),
+		nullIfEmpty(intent.AgentSessionID),
+		id,
+	)
+	if err != nil {
+		return fmt.Errorf("record run intent: %w", err)
+	}
+	return nil
+}
+
 // UpdateRunStarted moves a reserved (pending) run to running and records its
 // Binding, paths and deadline. The `AND state = 'pending'` guard makes it a
 // no-op on a run another writer already finished (e.g. a concurrent cancel), so

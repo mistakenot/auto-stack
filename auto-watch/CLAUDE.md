@@ -64,6 +64,17 @@ A TaskDef with no `backend` field runs on this Backend; a TaskDef's own `backend
 
 For a claude run the daemon assigns the Session id itself (a random UUID) before `Start`, launches the agent with `claude --session-id <uuid>`, and stores the id in the `agent_session_id` column on the run (store schema v4), so a run row links to its Session on any Backend. It is shown as `agent_session_id` in `run list`, `run get` and the RPC run payload; bash runs and runs from before v4 have none (`null` in the CLI JSON).
 
+## Crash-safe worker start
+
+A run's start records **intent before effect**, so a daemon crash or a failed store write mid-start never leaves a session or a worktree that no run row points at.
+
+- `startWorker` writes the deterministic session name (`runner.ScheduledRunName`), runtime dir, output and exit paths, worktree path, branch, Backend name and agent Session id to the still-`pending` row (`store.RecordRunIntent`, existing columns only) **before** it creates the worktree and before `Backend.Start`. `UpdateRunStarted` then moves the row to `running` and records the Binding.
+- **Reap's pending branch** (a run still `pending` after 5 minutes) finds the run's session by name with `Backend.Find`, stops it, removes the worktree, and only then fails the run. If the session cannot be confirmed gone (`Find` or `Stop` errors) the run stays `pending`, so its TaskDef is not dispatched beside a live session; one `system_warning` is logged per run and error and the next tick retries. A stopped session is logged as `pending_session_stopped`. An unregistered Backend is warned about and the run is failed without a stop.
+- **Startup reconcile** (`Service.ReconcileOrphans`, run by `Tick` until one pass completes cleanly): for every registered Backend and every known Project (registered, or named by a stored run), `Backend.List` is compared with the active run rows; a session no running run's Binding and no pending run's name claims is stopped and logged as `orphan_session_stopped`. A pending run's session is left to Reap. A `List` or `Stop` failure is a `system_warning` and the pass is retried next tick.
+- **`startWorker` is safe to repeat**: a session already running under the run's name is adopted (no second `Start`), a worktree already at the run's path is reused, and the agent Session id the first attempt recorded is kept.
+
+The named crash points (`daemon.CrashAfterReserve`, `CrashAfterIntent`, `CrashAfterWorktreeCreate`, `CrashAfterSessionStart`, `CrashBeforeRowUpdate`) exist for tests only: `SetCrashHook` (in `export_test.go`) lets a test panic at one, and `crash_safe_start_test.go` restarts a fresh `Service` over the same store to check there is one terminal run and no orphan.
+
 ## Cron Trigger evaluation
 
 A cron Trigger is evaluated level-based, not on the exact minute: it is due when the schedule's next due minute after `trigger_state.last_due_minute` is at or before the tick (`evaluateCron` in `internal/daemon/cron_catchup.go`). A tick that lands late — the daemon was down, restarting or busy — still fires it.
