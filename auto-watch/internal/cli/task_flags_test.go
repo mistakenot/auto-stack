@@ -74,7 +74,7 @@ func TestTaskCreateTimeoutAndBackend(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("task list failed: %s", stderr)
 	}
-	want := "plain\tbash\t-\t-\techo hi\nslow\tbash\ttmux\t30m\tsleep 1\n"
+	want := "plain\tbash\t-\t-\t-\techo hi\nslow\tbash\ttmux\t30m\t-\tsleep 1\n"
 	if stdout != want {
 		t.Fatalf("task list text = %q, want %q", stdout, want)
 	}

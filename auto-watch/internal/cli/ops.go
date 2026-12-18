@@ -94,6 +94,10 @@ func newStartCmd(application *app.App) *cobra.Command {
 			// Host-level default Backend. Unlike a bad TaskDef, which the tick
 			// skips per entry, a bad default would misroute every TaskDef with
 			// no backend field, so it is a usage error that stops the start.
+			quarantineAfter, err := loadQuarantineAfter()
+			if err != nil {
+				return &ExitError{Code: 1, Err: err}
+			}
 			defaultBackend, err := loadDefaultBackend(application.Backends.Names())
 			if err != nil {
 				return &ExitError{Code: 1, Err: err}
@@ -101,6 +105,7 @@ func newStartCmd(application *app.App) *cobra.Command {
 			if err := service.SetDefaultBackend(defaultBackend); err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
+			service.SetQuarantineAfter(quarantineAfter)
 			if once {
 				if err := writePIDMetadata(); err != nil {
 					return &ExitError{Code: 1, Err: err}
@@ -545,6 +550,11 @@ func collectHealth(ctx context.Context, db *store.Store, now func() time.Time) (
 		return "", nil, err
 	}
 	issues = append(issues, dedupGroups...)
+	quarantined, err := quarantineIssues(ctx, db)
+	if err != nil {
+		return "", nil, err
+	}
+	issues = append(issues, quarantined...)
 
 	// stop_unconfirmed: a past-deadline run whose backend Stop could not be
 	// confirmed is kept running (so no overlapping run starts) and flagged here

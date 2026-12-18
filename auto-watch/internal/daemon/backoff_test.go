@@ -89,6 +89,9 @@ func TestFailureBackoffExponential(t *testing.T) {
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	var clock time.Time
 	service := daemon.New(db, backend.NewRegistry(backendtest.New(1)), nil, func() time.Time { return clock }, nil)
+	// Quarantine (default: the 8th failure, at minute 127) would end the
+	// schedule before the cap shows; lift it out of the way.
+	service.SetQuarantineAfter(100)
 
 	var dispatched []int
 	prev := 0

@@ -30,6 +30,7 @@ func newTaskCmd(application *app.App) *cobra.Command {
 		newTaskListCmd(application),
 		newTaskRunCmd(application),
 		newTaskRemoveCmd(application),
+		newTaskUnquarantineCmd(application),
 	)
 	return taskCmd
 }
@@ -115,6 +116,8 @@ func newTaskListCmd(application *app.App) *cobra.Command {
 				Backend string `json:"backend"`
 				Timeout string `json:"timeout"`
 				Preview string `json:"preview"`
+				// The TaskDef's stored failure streak; all zero when it is healthy.
+				taskFailureView
 			}
 			rows := []taskRow{}
 			errs := []model.ValidationError{}
@@ -123,6 +126,7 @@ func newTaskListCmd(application *app.App) *cobra.Command {
 				ids = append(ids, id)
 			}
 			sort.Strings(ids)
+			failures := loadTaskFailureViews(cmd.Context(), cmd.ErrOrStderr(), cfg.ID)
 			for _, id := range ids {
 				task := cfg.Tasks[id]
 				if validationErrs := config.ValidateTaskEntry(id, task, application.Backends.Names()); len(validationErrs) > 0 {
@@ -130,6 +134,7 @@ func newTaskListCmd(application *app.App) *cobra.Command {
 					continue
 				}
 				row := taskRow{ID: id, Type: task.Type, Backend: strings.TrimSpace(task.Backend), Timeout: strings.TrimSpace(task.Timeout)}
+				row.taskFailureView = failures[id]
 				if task.Type == "bash" {
 					row.Command = task.Command
 					row.Preview = textout.Preview(task.Command)
@@ -145,8 +150,9 @@ func newTaskListCmd(application *app.App) *cobra.Command {
 					return &ExitError{Code: 1, Err: err}
 				}
 			} else {
-				for _, row := range rows {
-					fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\t%s\n", row.ID, row.Type, dashIfEmpty(row.Backend), dashIfEmpty(row.Timeout), row.Preview)
+				for i := range rows {
+					row := &rows[i]
+					fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\t%s\t%s\n", row.ID, row.Type, dashIfEmpty(row.Backend), dashIfEmpty(row.Timeout), row.statusText(), row.Preview)
 				}
 				writeValidationErrors(cmd.ErrOrStderr(), errs)
 			}

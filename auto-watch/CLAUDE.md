@@ -98,6 +98,19 @@ The daemon writes `~/.auto/watch/heartbeat.json` (`config.HeartbeatPath()`) at t
 - `backend_unavailable` — a running run whose backend is not registered in this build; it blocks its TaskDef until its deadline. The message carries the remediation.
 - `stop_unconfirmed` — a past-deadline run whose backend `Stop` could not be confirmed is kept running (so no overlapping run starts) and flagged until Stop succeeds or the backend reports it gone.
 
+## Failure backoff and quarantine
+
+A TaskDef's failure streak is stored per (Project, TaskDef) in the `task_failure_state` table (store schema v5): consecutive failures, last failure time, quarantined-at, and a hash of the definition it was earned against. It is written in the **same transaction** that marks a run terminal (`store.MarkRunTerminalWithStreak`, called through `Service.markTerminal`), and the dispatch gate (`Service.dispatchBlocked` in `internal/daemon/backoff.go`) reads it from the store on every Trigger evaluation. Nothing is held in memory, so the streak survives a daemon restart.
+
+- **Backoff.** After n consecutive failures no Trigger dispatches the TaskDef for min(2^(n-1), 64) minutes after the last failure (1, 2, 4 … 64). A skip is a `task_backoff` Event. Every failure reason counts except `cancelled`.
+- **Quarantine.** The failure that brings the streak to `quarantine_after_failures` (global watch setting in `~/.auto/watch/settings.json`, default 8 — about two hours of backoff; read once at `auto watch start`; a negative value stops the start) quarantines the TaskDef: no Trigger dispatches it. It is reported once, as a `task_quarantined` Event and a `watch.task.quarantined` bus event, both carrying the remediation; skips after that are silent. `auto watch health` lists it as a `task_quarantined` issue until it is lifted.
+- **Owed fires.** A cursor-advancing Trigger (file_created, branch-changed cron) records an owed fire with reason `backoff` or `quarantined`, so the fire is delivered once the TaskDef is eligible again.
+- **Inspect.** `auto watch task list` shows `consecutive_failures`, `quarantined`, `last_failure_at`, `quarantined_at` and `next_eligible_at` per TaskDef (text mode: a `-` / `failing(n)` / `quarantined(n)` column before the preview). It never creates the store.
+- **Clear.** Three things clear the streak, quarantine included:
+  - `auto watch task unquarantine <project> <task>` (JSON by default, `--text`). It writes the store directly and logs `task_unquarantined`; the running daemon picks it up on the next tick. It also clears a streak that is only backing off, and is a successful no-op on a healthy TaskDef; an unknown Project or TaskDef fails.
+  - A successful run. A manual `task.run` of a quarantined TaskDef is allowed (the RPC path is not gated); if it fails the quarantine stays and is not reported again.
+  - A changed definition: the TaskDef's type, command or prompt differs from the one the streak was earned against (`daemon.TaskConfigHash`), logged as `task_streak_cleared`. Changing only `backend` or `timeout` keeps the streak.
+
 ## Debugging a failed run
 
 ```bash
