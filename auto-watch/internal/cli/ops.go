@@ -770,8 +770,8 @@ func statfsFreeBytes(path string) (int64, error) {
 	if err := syscall.Statfs(path, &st); err != nil {
 		return 0, err
 	}
-	//nolint:gosec // block count and size are non-negative filesystem counters
-	return int64(st.Bavail) * st.Bsize, nil
+	//nolint:gosec,unconvert // non-negative filesystem counters; Bsize is int64 on Linux but uint32 on darwin
+	return int64(st.Bavail) * int64(st.Bsize), nil
 }
 
 // heartbeatIssues reports a stale_heartbeat issue (with age and last_error) when
