@@ -1,6 +1,7 @@
 package conformance_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,7 +117,50 @@ func TestNothingOutsideTheMailPackageOpensTheStore(t *testing.T) {
 	if root == "" {
 		t.Skip("no go.work above this module — standalone checkout, nothing repo-wide to guard")
 	}
+	violations, err := seamViolations(root)
+	if err != nil {
+		t.Fatalf("walk the repository: %v", err)
+	}
+	for _, violation := range violations {
+		t.Error(violation)
+	}
+}
 
+// TestSeamGuardSkipsNestedCheckouts pins the walk to this checkout. Other
+// copies of the repository live inside it on a working Host (an `auto watch`
+// Run's worktree under .auto/watch/worktrees, an evals fixture cache), and each
+// copy's own auto-mail sources look like violations when read from outside.
+func TestSeamGuardSkipsNestedCheckouts(t *testing.T) {
+	root := t.TempDir()
+	offender := "package x\n\nimport _ \"" + internalImport + "store\"\n"
+	write := func(rel, content string) {
+		t.Helper()
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.work", "go 1.26\n")
+	write("auto-other/real.go", offender)
+	write(".auto/watch/worktrees/run-1/go.work", "go 1.26\n")
+	write(".auto/watch/worktrees/run-1/auto-other/copy.go", offender)
+
+	violations, err := seamViolations(root)
+	if err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+	if len(violations) != 1 || !strings.HasPrefix(violations[0], "auto-other/real.go ") {
+		t.Fatalf("want exactly the violation in this checkout, got %q", violations)
+	}
+}
+
+// seamViolations walks the checkout at root and returns one line per file that
+// breaks the seam.
+func seamViolations(root string) ([]string, error) {
+	var violations []string
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -127,7 +171,7 @@ func TestNothingOutsideTheMailPackageOpensTheStore(t *testing.T) {
 		}
 		rel = filepath.ToSlash(rel)
 		if entry.IsDir() {
-			if rel != "." && !scannedDir(rel) {
+			if rel != "." && (!scannedDir(rel) || nestedCheckout(path)) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -144,23 +188,29 @@ func TestNothingOutsideTheMailPackageOpensTheStore(t *testing.T) {
 		if !strings.HasPrefix(rel, storeOwner) && rel != exempt {
 			if name, named := containsAny(text, mailStoreNames); named {
 				if opener, opens := containsAny(text, dbOpeners); opens {
-					t.Errorf("%s names the mail store (%q) and opens a database (%q) — "+
+					violations = append(violations, fmt.Sprintf("%s names the mail store (%q) and opens a database (%q) — "+
 						"nothing outside %s may read the mail store; go through mail.Client",
-						rel, name, opener, storeOwner)
+						rel, name, opener, storeOwner))
 				}
 			}
 		}
 
 		if !strings.HasPrefix(rel, "auto-mail/") && strings.Contains(text, internalImport) {
-			t.Errorf("%s imports %s… from outside the auto-mail module — "+
+			violations = append(violations, fmt.Sprintf("%s imports %s… from outside the auto-mail module — "+
 				"the store is internal on purpose; go through mail.Client",
-				rel, internalImport)
+				rel, internalImport))
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("walk the repository: %v", err)
-	}
+	return violations, err
+}
+
+// nestedCheckout reports whether a directory below the root is another copy of
+// the repository: it carries its own go.work, the same marker repoRoot uses to
+// find this one. Such a copy is guarded by its own run of this test.
+func nestedCheckout(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "go.work"))
+	return err == nil
 }
 
 // scannedDir keeps the walk off trees that hold no first-party source. Pruning
