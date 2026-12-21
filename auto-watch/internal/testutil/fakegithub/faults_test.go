@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -177,6 +178,40 @@ func TestFaults(t *testing.T) {
 		}
 		if resp := get(t, url, "If-None-Match", fresh.Header.Get("ETag")); resp.Status != http.StatusNotModified {
 			t.Errorf("conditional GET of a stale list: status %d, want 304", resp.Status)
+		}
+	})
+
+	t.Run("one fault per request, in the order added", func(t *testing.T) {
+		s := seed(t)
+		url := s.URL + listPath + "?state=all"
+		old := get(t, url)
+		mustPR(t)(s.OpenPR(owner, repo, fakegithub.OpenPROptions{Title: "second", Head: "two"}))
+		for _, f := range []fakegithub.Fault{
+			{Kind: fakegithub.FaultSlow, Delay: time.Millisecond, Count: 1},
+			{Kind: fakegithub.FaultStale, Count: 1},
+			{Kind: fakegithub.FaultServerError, Count: 1},
+		} {
+			if err := s.AddFault(f); err != nil {
+				t.Fatal(err)
+			}
+		}
+		slow, stale, failed, clean := get(t, url), get(t, url), get(t, url), get(t, url)
+		if bytes.Equal(slow.Body, old.Body) {
+			t.Errorf("the slow request also used the stale fault")
+		}
+		if !bytes.Equal(stale.Body, old.Body) {
+			t.Errorf("the second request was not stale: %s", stale.Body)
+		}
+		if failed.Status != http.StatusInternalServerError || clean.Status != http.StatusOK {
+			t.Errorf("statuses %d, %d; want 500 then 200", failed.Status, clean.Status)
+		}
+		var got []fakegithub.FaultKind
+		for _, r := range s.Requests()[1:] {
+			got = append(got, r.Fault)
+		}
+		want := []fakegithub.FaultKind{fakegithub.FaultSlow, fakegithub.FaultStale, fakegithub.FaultServerError, ""}
+		if !slices.Equal(got, want) {
+			t.Errorf("recorded faults %q, want %q", got, want)
 		}
 	})
 

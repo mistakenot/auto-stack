@@ -319,42 +319,79 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		Body:   string(body),
 	}
 	s.requests = append(s.requests, rec)
-	fault := s.takeFault(name, false)
-	if fault != nil {
-		rec.Fault = fault.Kind
-	}
-	s.mu.Unlock()
-
-	// Waiting happens outside the lock so verbs and other requests go on.
-	if fault != nil && (fault.Kind == FaultHang || fault.Kind == FaultSlow) {
-		var timer <-chan time.Time
-		if fault.Kind == FaultSlow {
-			timer = time.After(fault.Delay)
-		}
-		select {
-		case <-timer:
-		case <-r.Context().Done():
-			return
-		case <-s.done:
-			// Drop the connection rather than send an empty 200.
-			panic(http.ErrAbortHandler)
-		}
-	}
-
-	s.mu.Lock()
-	status, header, out := s.respond(r, rt, rec, fault, &apiRequest{
+	rq := &apiRequest{
 		params: params,
 		query:  firstValues(r),
 		raw:    r.URL.RawQuery,
 		body:   body,
 		base:   base,
-	})
-	rec.Status = status
+	}
+	// Exactly one fault applies to a request: the first one added that
+	// matches the route and, for a stale fault, has an older body to serve.
+	fault := s.takeFault(name, func() bool { return s.hasOlderBody(r, rt, rq) })
+	if fault != nil {
+		rec.Fault = fault.Kind
+	}
+	if fault == nil || (fault.Kind != FaultHang && fault.Kind != FaultSlow) {
+		// No wait, so answer without letting go of the lock: the state a
+		// stale fault was chosen against is the state that is rendered.
+		status, header, out := s.respond(r, rt, fault, rq)
+		rec.Status = status
+		s.mu.Unlock()
+		send(w, status, header, out)
+		return
+	}
 	s.mu.Unlock()
 
+	// Waiting happens outside the lock so verbs and other requests go on.
+	var timer <-chan time.Time
+	if fault.Kind == FaultSlow {
+		timer = time.After(fault.Delay)
+	}
+	select {
+	case <-timer:
+	case <-r.Context().Done():
+		return
+	case <-s.done:
+		// Drop the connection rather than send an empty 200.
+		panic(http.ErrAbortHandler)
+	}
+
+	s.mu.Lock()
+	status, header, out := s.respond(r, rt, fault, rq)
+	rec.Status = status
+	s.mu.Unlock()
+	send(w, status, header, out)
+}
+
+func send(w http.ResponseWriter, status int, header http.Header, out []byte) {
 	maps.Copy(w.Header(), header)
 	w.WriteHeader(status)
 	_, _ = w.Write(out)
+}
+
+// hasOlderBody reports whether a stale fault has something to serve for this
+// request: a body it was served before the state last changed.
+func (s *Server) hasOlderBody(r *http.Request, rt *apiRoute, rq *apiRequest) bool {
+	if rt == nil || r.Method != http.MethodGet {
+		return false
+	}
+	hist := s.served[servedKey(r)]
+	if hist == nil || hist.last == nil {
+		return false
+	}
+	if hist.prev != nil {
+		return true
+	}
+	probe := *rq
+	probe.docs = rt.docs
+	resp := rt.handle(s, &probe)
+	out, err := json.Marshal(resp.body)
+	return err == nil && resp.status == http.StatusOK && !bytes.Equal(hist.last.body, out)
+}
+
+func servedKey(r *http.Request) string {
+	return r.Method + " " + r.URL.Path + "?" + r.URL.RawQuery
 }
 
 func firstValues(r *http.Request) map[string]string {
@@ -405,7 +442,7 @@ func (s *Server) match(method, path string) (*apiRoute, map[string]string) {
 
 // respond builds the whole response under the lock: faults, the rate limit,
 // the handler, then ETag and conditional handling.
-func (s *Server) respond(r *http.Request, rt *apiRoute, rec *Request, fault *Fault, rq *apiRequest) (int, http.Header, []byte) {
+func (s *Server) respond(r *http.Request, rt *apiRoute, fault *Fault, rq *apiRequest) (int, http.Header, []byte) {
 	h := http.Header{}
 	h.Set("Content-Type", "application/json; charset=utf-8")
 	h.Set("X-GitHub-Media-Type", "github.v3; format=json")
@@ -475,7 +512,7 @@ func (s *Server) respond(r *http.Request, rt *apiRoute, rec *Request, fault *Fau
 	// and answer 304 when the client already has it.
 	sum := sha256.Sum256(out)
 	fresh := &served{body: out, etag: `"` + hex.EncodeToString(sum[:]) + `"`, link: resp.link}
-	key := r.Method + " " + r.URL.Path + "?" + r.URL.RawQuery
+	key := servedKey(r)
 	hist := s.served[key]
 	if hist == nil {
 		hist = &history{}
@@ -487,9 +524,8 @@ func (s *Server) respond(r *http.Request, rt *apiRoute, rec *Request, fault *Fau
 		hist.last = fresh
 	}
 	send := fresh
-	if hist.prev != nil && s.takeFault(rec.Route, true) != nil {
+	if fault != nil && fault.Kind == FaultStale && hist.prev != nil {
 		send = hist.prev
-		rec.Fault = FaultStale
 	}
 	h.Set("ETag", send.etag)
 	if send.link != "" {

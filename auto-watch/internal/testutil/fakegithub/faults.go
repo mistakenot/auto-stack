@@ -113,15 +113,18 @@ func (s *Server) Faults() []Fault {
 	return out
 }
 
-// takeFault finds the first armed fault for route and uses one of its count.
-// stale selects stale faults or everything else: a stale fault is only taken
-// once the handler knows it has an older body to serve.
-func (s *Server) takeFault(route Route, stale bool) *Fault {
+// takeFault finds the first armed fault for route, in the order added, and
+// uses one of its count. Exactly one fault applies to a request. staleOK
+// says whether the request has an older body to serve: a stale fault without
+// one is passed over and stays armed.
+func (s *Server) takeFault(route Route, staleOK func() bool) *Fault {
 	for i, f := range s.faults {
-		if (f.Kind == FaultStale) != stale {
+		if f.Route != RouteAny && f.Route != route {
 			continue
 		}
-		if f.Route != RouteAny && f.Route != route {
+		// A stale fault with nothing older to serve stays armed and lets
+		// the faults after it have the request.
+		if f.Kind == FaultStale && !staleOK() {
 			continue
 		}
 		if f.Count > 0 {
