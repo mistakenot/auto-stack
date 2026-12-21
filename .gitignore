@@ -20,6 +20,7 @@ auto-cli/auto
 !auto-plan/internal/*/testdata/**
 !auto-plan/e2e/testdata/
 !auto-plan/e2e/testdata/**
+!auto-watch/internal/testutil/fakegithub/testdata/
 
 # Credentials and secrets
 *.env
@@ -43,6 +44,8 @@ credentials.json
 __pycache__/
 .venv/
 .pytest_cache/
+# Per-test evidence the harness scenarios save (run lists, event dumps, ...)
+harness/.evidence/
 
 # Agent/daemon run output
 jobs/
