@@ -213,6 +213,18 @@ func TestDoctorInvariantsAgainstLiveDaemon(t *testing.T) {
 	if err := os.MkdirAll(expired, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// A clean checkout: a dirty one is kept on purpose, and one git cannot
+	// read is unknown.
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = expired
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
 	withStore(func(db *store.Store) {
 		id := reserve(db, "expired", now.Add(-50*time.Hour))
 		if err := db.RecordRunIntent(ctx, id, &store.RunIntent{WorktreePath: expired, Backend: "tmux"}); err != nil {

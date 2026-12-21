@@ -15,6 +15,7 @@ import (
 	"github.com/mistakenot/auto-shared/backend"
 	"github.com/mistakenot/auto-watch/internal/config"
 	"github.com/mistakenot/auto-watch/internal/daemon"
+	"github.com/mistakenot/auto-watch/internal/gitx"
 	"github.com/mistakenot/auto-watch/internal/model"
 	"github.com/mistakenot/auto-watch/internal/store"
 )
@@ -261,8 +262,15 @@ func checkRunningRunsLive(ctx context.Context, opts *InvariantOptions, runs []mo
 			unknown = append(unknown, fmt.Sprintf("run %d: no runtime dir or backend target recorded", run.ID))
 			continue
 		}
+		// Probe, never Status: tmux's Status removes a session it finds dead,
+		// and this check must not change anything.
+		prober, ok := b.(backend.Prober)
+		if !ok {
+			unknown = append(unknown, fmt.Sprintf("run %d: backend %q has no read-only status probe", run.ID, b.Name()))
+			continue
+		}
 		callCtx, cancel := context.WithTimeout(ctx, invariantBackendCallTime)
-		st, err := b.Status(callCtx, backend.Binding{Manager: run.Backend, Target: run.BackendTarget}, run.RuntimeDir)
+		st, err := prober.Probe(callCtx, backend.Binding{Manager: run.Backend, Target: run.BackendTarget}, run.RuntimeDir)
 		cancel()
 		if err != nil {
 			unknown = append(unknown, fmt.Sprintf("run %d: %s status failed: %v", run.ID, b.Name(), err))
@@ -565,7 +573,8 @@ func checkNoOrphanRunDirs(runs []model.RunRecord, runsDir string, dirs map[int64
 
 // checkExpiredWorktrees: a run that ended longer ago than the worktree TTL
 // (plus a tick for Clean to act) has no worktree left, unless the daemon kept
-// it on purpose because it had uncommitted work (a worktree_kept_dirty Event).
+// it on purpose because it had uncommitted work (a worktree_kept_dirty Event,
+// or, when retention has pruned that Event, a dirty `git status`).
 func checkExpiredWorktrees(ctx context.Context, db *store.Store, runs []model.RunRecord, now time.Time) InvariantCheck {
 	var violations []Violation
 	var unknown []string
@@ -593,6 +602,18 @@ func checkExpiredWorktrees(ctx context.Context, db *store.Store, runs []model.Ru
 				kept++
 				continue
 			}
+		}
+		// No keep Event is not proof: event retention can prune it before the
+		// next tick logs it again. Ask git the question the daemon asks; a
+		// worktree git cannot read is kept by the daemon too, so it is unknown.
+		dirty, err := gitx.IsDirty(wt)
+		if err != nil {
+			unknown = append(unknown, fmt.Sprintf("run %d: cannot tell whether worktree %s has uncommitted work: %v", run.ID, wt, err))
+			continue
+		}
+		if dirty {
+			kept++
+			continue
 		}
 		violations = append(violations, runViolation(run, CodeExpiredWorktreeLeft, "worktree_path",
 			fmt.Sprintf("run %d ended %s ago but its worktree %s is still on disk", run.ID, now.Sub(run.CompletedAt).Round(time.Minute), wt),

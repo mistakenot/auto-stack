@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,13 +26,14 @@ type fakeSession struct {
 }
 
 // invFakeBackend is an in-memory Backend: sessions are keyed by name (also the
-// Target), Status says running for a live session and lost otherwise, and
+// Target), Probe says running for a live session and lost otherwise, and
 // statusErr/listErr make the matching call fail.
 type invFakeBackend struct {
-	sessions  map[string]*fakeSession
-	statusErr error
-	listErr   error
-	stopped   []string
+	sessions    map[string]*fakeSession
+	statusErr   error
+	listErr     error
+	stopped     []string
+	statusCalls int
 }
 
 func (f *invFakeBackend) Name() string { return "fake" }
@@ -38,7 +41,14 @@ func (f *invFakeBackend) Start(context.Context, *backend.StartSpec) (backend.Bin
 	return backend.Binding{}, errors.New("not used")
 }
 
-func (f *invFakeBackend) Status(_ context.Context, binding backend.Binding, _ string) (backend.Status, error) {
+// Status is the daemon's call, which may clean up; the invariant check must
+// use Probe instead, so Status only counts that it was called.
+func (f *invFakeBackend) Status(ctx context.Context, binding backend.Binding, runDir string) (backend.Status, error) {
+	f.statusCalls++
+	return f.Probe(ctx, binding, runDir)
+}
+
+func (f *invFakeBackend) Probe(_ context.Context, binding backend.Binding, _ string) (backend.Status, error) {
 	if f.statusErr != nil {
 		return backend.Status{}, f.statusErr
 	}
@@ -241,6 +251,11 @@ func TestInvariantsEndedSession(t *testing.T) {
 	if v.RunID == nil || *v.RunID != id || v.ProjectID != invProject || v.TaskID != "lost" {
 		t.Fatalf("violation does not name the run: %+v", v)
 	}
+	// Liveness comes from the read-only Probe: Status may clean up a dead
+	// session (tmux does), so it must never be called.
+	if w.fake.statusCalls != 0 || len(w.fake.stopped) != 0 {
+		t.Fatalf("Status calls %d, stops %v; want the read-only Probe only", w.fake.statusCalls, w.fake.stopped)
+	}
 }
 
 func TestInvariantsEndedSessionInsideLostGraceIsOK(t *testing.T) {
@@ -351,12 +366,61 @@ func TestInvariantsOrphanRunDir(t *testing.T) {
 	}
 }
 
+// gitCommitted makes dir a git repo with one commit and nothing uncommitted.
+func gitCommitted(t *testing.T, dir string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = withoutGitEnv()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+}
+
+// withoutGitEnv drops GIT_DIR and friends, which a pre-commit hook sets and
+// which would point git at the outer repo.
+func withoutGitEnv() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GIT_DIR=") && !strings.HasPrefix(kv, "GIT_WORK_TREE=") && !strings.HasPrefix(kv, "GIT_INDEX_FILE=") {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
 func TestInvariantsExpiredWorktree(t *testing.T) {
 	w := newInvWorld(t)
 	id := w.running("old", testNow.Add(-50*time.Hour))
 	w.finish(id, "old", testNow.Add(-48*time.Hour))
+	wt := filepath.Join(config.WorktreesDir(w.project), runner.ScheduledRunName(id, "old"))
+
+	// A worktree git cannot read: the daemon keeps it, so it is unknown.
 	r := w.check(testNow)
+	if r.Status != InvariantUnknown || r.HasViolations() {
+		t.Fatalf("an unreadable worktree is unknown, not violated: %s %v", r.Status, codes(&r))
+	}
+
+	// A clean worktree left past the TTL is the violation.
+	gitCommitted(t, wt)
+	r = w.check(testNow)
 	wantOnly(t, &r, CodeExpiredWorktreeLeft)
+
+	// A dirty worktree whose keep Event retention has pruned is kept, not left.
+	if err := os.WriteFile(filepath.Join(wt, "work.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := w.check(testNow); r.Status != InvariantOK {
+		t.Fatalf("a dirty worktree with no keep Event is not a violation: %v", codes(&r))
+	}
+	if err := os.Remove(filepath.Join(wt, "work.txt")); err != nil {
+		t.Fatal(err)
+	}
 
 	// A worktree the daemon kept on purpose (uncommitted work) is not one.
 	w.with(func(db *store.Store) {
