@@ -1,5 +1,5 @@
 ---
-hash: "74375278"
+hash: "a4ca71cd"
 id: "e277113a"
 read_when: "adding Codex session ingestion to auto-etl or mapping Codex fields to normalized schema"
 summary: "Requirements for ingesting OpenAI Codex session history into auto-etl normalized parquet datasets, covering file discovery, schema mapping, and Codex-specific idiosyncrasies."
@@ -9,6 +9,43 @@ title: "Codex Integration Requirements"
 # Codex Integration Requirements
 
 Add Codex CLI session history as a second ingestion source for auto-etl, producing the same normalized `messages` and `sessions` parquet datasets that the Claude parser already produces.
+
+> **Superseded in part (2026-12-21).** The on-disk format is now documented in
+> [docs/reference/codex-home-reference.md](../../docs/reference/codex-home-reference.md), captured
+> against `codex-cli 0.164.0` and the Codex source. Where the two disagree, the reference is right.
+> Known errors in the sections below, which were written against an older, smaller corpus:
+>
+> - Token counts **do** exist: `token_count.info.total_token_usage` (cumulative) and, from CLI 0.153,
+>   `token_usage_record` lines.
+> - Subagents **do** exist: `spawn_agent` / `wait_agent` / `close_agent` calls, and a child rollout
+>   links to its parent through `session_meta.source.subagent.thread_spawn.parent_thread_id`.
+> - File edits are `apply_patch` custom tool calls, not shell commands.
+> - Missing here: the code-mode `exec` tool, `write_stdin`, `update_plan`, `web_search_call`, the
+>   `world_state`, `compacted` and `token_usage_record` line types, the `ordinal` and `metadata`
+>   line keys, and the paginated history generation that starts at CLI 0.151.
+> - The corpus profile below is out of date.
+
+## Compatibility requirement
+
+Added 2026-12-21. Codex support must keep working across a Codex upgrade: Sessions written by older CLI versions stay readable, and the tooling works with both the older and the newer CLI. Details of each format generation and of the 0.164.0 to 0.179.0 changes are in the reference.
+
+Sessions on disk:
+
+- The parser reads every rollout generation in one pass: legacy (CLI 0.115 to 0.150) and paginated (0.151 onward). The generation is detected per file from `session_meta.history_mode` and the line types present, never from the installed CLI version.
+- Fixtures include at least one real-shaped file from each generation, and a new generation adds a fixture rather than replacing one.
+- Unknown line types, payload types and fields are skipped without failing the file.
+- Ingest never depends on Codex rewriting or migrating old rollouts, and never modifies a rollout.
+- A Session keeps its identity (the thread id) if Codex later rewrites, compresses (`.jsonl.zst`) or archives its file, so re-ingesting it replaces the earlier rows instead of duplicating them.
+- `state_5.sqlite` and the other stores are optional enrichment. A missing, renamed or newer-schema file degrades to rollout-only output, not an error.
+
+Hooks and launching (for the tools that integrate with a running Codex):
+
+- Hook payload handling accepts both the older and the newer shapes and ignores fields it does not know.
+- A launch uses only flags that exist on both sides of the upgrade: a positional prompt, stdin redirected from `/dev/null`, `--json`, and no `-c` overrides.
+- A consumer of `codex exec --json` tolerates event and item types it does not know.
+- Where behaviour must differ by version, branch on `codex --version`, and say so in `doctor`.
+
+Not yet verified: whether an older CLI rejects a `hooks.json` that names an event it does not know (for example `SessionEnd`).
 
 ## Source Data
 
