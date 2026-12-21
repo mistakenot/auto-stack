@@ -43,3 +43,13 @@ func homeDefaults() (input, output string) {
 	output = filepath.Join(home, ".auto", "etl", "output")
 	return input, output
 }
+
+// codexDefault is the default --codex-input: $CODEX_HOME/sessions when
+// CODEX_HOME is set, else ~/.codex/sessions.
+func codexDefault() string {
+	if home := os.Getenv("CODEX_HOME"); home != "" {
+		return filepath.Join(home, "sessions")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".codex", "sessions")
+}

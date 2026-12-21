@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,12 +28,14 @@ import (
 )
 
 var (
-	inputDir     string
-	outputDir    string
-	fullRun      bool
-	onlyFlag     []string
-	repoPathFlag []string
-	sinceFlag    string
+	inputDir      string
+	codexInputDir string
+	agentFlag     []string
+	outputDir     string
+	fullRun       bool
+	onlyFlag      []string
+	repoPathFlag  []string
+	sinceFlag     string
 )
 
 // validOnlyValues is the set of valid --only values.
@@ -45,10 +48,27 @@ var validOnlyValues = map[string]bool{
 
 func newRunCmd() *cobra.Command {
 	defaultInput, defaultOutput := homeDefaults()
+	defaultCodexInput := codexDefault()
 
 	runCmd := &cobra.Command{
 		Use:   "run",
 		Short: "Run the ETL pipeline",
+		Long: `Run the ETL pipeline: ingest Sessions and the other sources into partitioned parquet.
+
+The sessions source covers every agent:
+  claude  every *.jsonl under --input (default ~/.claude/projects)
+  codex   rollout-*.jsonl and rollout-*.jsonl.zst under --codex-input/{yyyy}/{mm}/{dd}/
+          (default $CODEX_HOME/sessions, else ~/.codex/sessions), plus the sibling
+          archived_sessions/ directory. A missing directory is not an error.
+          Codex rollouts are discovered and counted but not parsed yet; --debug
+          reports them as skipped.
+
+Use --agent to limit the sessions source to some agents (repeatable; default all).
+With --full, the sessions source discards and rebuilds only the selected agents'
+rows: every agent's rows when --agent is not given.`,
+		Example: `  auto etl run                                  # every source, every agent
+  auto etl run --only sessions --agent claude   # Claude Sessions only
+  auto etl run --only sessions --agent codex --full  # rebuild Codex rows, keep Claude rows`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var runStart time.Time
 			if debug {
@@ -60,19 +80,36 @@ func newRunCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			agents, err := parseAgentFlag(agentFlag)
+			if err != nil {
+				return err
+			}
+			if len(agentFlag) > 0 && !sources["sessions"] {
+				return errors.New("--agent limits the sessions source, which --only leaves out; add sessions to --only or drop --agent")
+			}
 
 			if fullRun {
 				for _, source := range []string{"sessions", "git", "github", "hooks"} {
 					if !sources[source] {
 						continue
 					}
-					if err := resetSource(source, outputDir); err != nil {
+					if source == "sessions" {
+						err = resetSessions(outputDir, agents)
+					} else {
+						err = resetSource(source, outputDir)
+					}
+					if err != nil {
 						return err
 					}
 				}
 			}
 
-			fmt.Printf("input:  %s\n", inputDir)
+			if !sources["sessions"] || agents[parser.AgentClaude] {
+				fmt.Printf("input:  %s\n", inputDir)
+			}
+			if sources["sessions"] && agents[parser.AgentCodex] {
+				fmt.Printf("codex input: %s\n", codexInputDir)
+			}
 			fmt.Printf("output: %s\n", outputDir)
 
 			remotes := loadRemotesCache()
@@ -80,7 +117,7 @@ func newRunCmd() *cobra.Command {
 
 			// Session ETL phase
 			if sources["sessions"] {
-				if err := runSessionETL(hostID, remotes); err != nil {
+				if err := runSessionETL(hostID, remotes, sessionSources(agents)); err != nil {
 					return err
 				}
 			}
@@ -133,6 +170,10 @@ func newRunCmd() *cobra.Command {
 	}
 
 	runCmd.Flags().StringVar(&inputDir, "input", defaultInput, "Input directory containing raw session data")
+	runCmd.Flags().StringVar(&codexInputDir, "codex-input", defaultCodexInput,
+		"Codex sessions directory holding {yyyy}/{mm}/{dd}/rollout-*.jsonl; its sibling archived_sessions/ is read too. A missing directory is not an error.")
+	runCmd.Flags().StringSliceVar(&agentFlag, "agent", nil,
+		"Limit the sessions source to these agents (repeatable: claude, codex). Default: all.")
 	runCmd.Flags().StringVar(&outputDir, "output", defaultOutput, "Output directory for transformed parquet files")
 	runCmd.Flags().BoolVar(&fullRun, "full", false,
 		"Discard the derived output and ingestion cursor for the selected sources, then rebuild them from source. "+
@@ -167,7 +208,49 @@ func parseOnlyFlag(values []string) (map[string]bool, error) {
 	return sources, nil
 }
 
-func runSessionETL(hostID string, remotes map[string]string) error {
+// validAgents is the set of valid --agent values, in display order.
+var validAgents = parser.Agents()
+
+// parseAgentFlag validates and normalizes the --agent flag values (trimmed,
+// lowercased, deduplicated). Returns the set of agents the sessions source
+// covers; no values means every agent.
+func parseAgentFlag(values []string) (map[string]bool, error) {
+	agents := make(map[string]bool, len(validAgents))
+	if len(values) == 0 {
+		for _, a := range validAgents {
+			agents[a] = true
+		}
+		return agents, nil
+	}
+	for _, v := range values {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if !slices.Contains(validAgents, v) {
+			return nil, fmt.Errorf("invalid --agent value %q; valid values: %s", v, strings.Join(validAgents, ", "))
+		}
+		agents[v] = true
+	}
+	return agents, nil
+}
+
+// sessionSources builds the sessions source's per-agent inputs for the selected
+// agents, in parser.Agents() order.
+func sessionSources(agents map[string]bool) []parser.Source {
+	var sources []parser.Source
+	for _, a := range validAgents {
+		if !agents[a] {
+			continue
+		}
+		switch a {
+		case parser.AgentClaude:
+			sources = append(sources, parser.ClaudeSource(inputDir))
+		case parser.AgentCodex:
+			sources = append(sources, parser.CodexSource(codexInputDir))
+		}
+	}
+	return sources
+}
+
+func runSessionETL(hostID string, remotes map[string]string, sources []parser.Source) error {
 	var phaseStart time.Time
 
 	// Parse phase
@@ -175,7 +258,7 @@ func runSessionETL(hostID string, remotes map[string]string) error {
 		phaseStart = time.Now()
 	}
 	parseBar := &progress.Bar{Label: "parsing"}
-	sessions, err := parser.ScanAndParse(inputDir, func(current, total int) {
+	sessions, scanStats, err := parser.ScanSources(sources, func(current, total int) {
 		parseBar.Total = total
 		parseBar.Update(current)
 	})
@@ -185,6 +268,15 @@ func runSessionETL(hostID string, remotes map[string]string) error {
 	parseBar.Done()
 	fmt.Printf("parsed %d sessions\n", len(sessions))
 	if debug {
+		for _, src := range sources {
+			st := scanStats[src.Agent]
+			fmt.Fprintf(os.Stderr, "[debug] %s: %d files found in %s, %d parsed, %d failed, %d empty",
+				src.Agent, st.Found, src.Root, st.Parsed, st.Failed, st.Empty)
+			if st.NoParser > 0 {
+				fmt.Fprintf(os.Stderr, ", %d skipped: no %s parser yet", st.NoParser, src.Agent)
+			}
+			fmt.Fprintln(os.Stderr)
+		}
 		fmt.Fprintf(os.Stderr, "[debug] parse: %s\n", time.Since(phaseStart))
 	}
 
@@ -529,7 +621,8 @@ var sourceDatasets = map[string][]string{
 // Deleting a source's output without also resetting its cursor is unrecoverable:
 // the source skips everything it has already seen, so the rows are gone and no
 // subsequent run can rebuild them. Sessions has no cursor — it re-derives its
-// whole output from the raw corpus every run.
+// whole output from the raw corpus every run. Its --full goes through
+// resetSessions, which is scoped by agent.
 func sourceCursor(source string) string {
 	switch source {
 	case "git":
@@ -541,6 +634,35 @@ func sourceCursor(source string) string {
 	default:
 		return ""
 	}
+}
+
+// resetSessions is --full for the sessions source. With every agent selected it
+// discards the messages and sessions datasets whole, as resetSource does. With
+// --agent narrowing the run it drops only the selected agents' rows, because the
+// run that follows rebuilds only those agents: deleting the datasets would lose
+// the other agents' rows until their next run, and for good if their raw files
+// are gone.
+//
+// When the sessions source gains a per-file input cursor (auto-6t1.2), its
+// entries are keyed by (agent, path), and this is where the selected agents'
+// entries are reset.
+func resetSessions(outputDir string, agents map[string]bool) error {
+	if len(agents) == len(validAgents) {
+		return resetSource("sessions", outputDir)
+	}
+	selected := make([]string, 0, len(agents))
+	for _, a := range validAgents {
+		if agents[a] {
+			selected = append(selected, a)
+		}
+	}
+	stats, err := writer.DropAgents(outputDir, agents)
+	if err != nil {
+		return fmt.Errorf("full rebuild of %s Sessions: %w", strings.Join(selected, ", "), err)
+	}
+	fmt.Printf("full rebuild: dropped %d %s sessions and %d messages from %s\n",
+		stats.Sessions, strings.Join(selected, ", "), stats.Messages, outputDir)
+	return nil
 }
 
 // resetSource discards a source's derived output and its ingestion cursor so the

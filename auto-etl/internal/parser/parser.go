@@ -13,6 +13,7 @@ import (
 // ParsedSession holds all parsed data from a single JSONL session file.
 type ParsedSession struct {
 	ID              string
+	Agent           string // the agent that wrote the file: AgentClaude or AgentCodex
 	ParentSessionID string // set for subagent files, empty for parents
 	AgentID         string // hex agent ID from JSONL lines
 	SubagentName    string // from .meta.json agentType
@@ -154,39 +155,13 @@ type rawMessage struct {
 // ProgressFunc is called during processing with (current, total) counts.
 type ProgressFunc func(current, total int)
 
-// ScanAndParse walks inputDir finding all .jsonl files and parses each one.
-// An optional progress callback is invoked after each file is processed.
+// ScanAndParse finds every Claude Session file under inputDir and parses each
+// one. An optional progress callback is invoked after each file is processed.
+// It is the Claude-only form of ScanSources.
 func ScanAndParse(inputDir string, onProgress ...ProgressFunc) ([]ParsedSession, error) {
-	files, err := findJSONLFiles(inputDir)
+	sessions, _, err := ScanSources([]Source{ClaudeSource(inputDir)}, onProgress...)
 	if err != nil {
 		return nil, fmt.Errorf("scanning %s: %w", inputDir, err)
-	}
-
-	var progress ProgressFunc
-	if len(onProgress) > 0 {
-		progress = onProgress[0]
-	}
-
-	total := len(files)
-	var sessions []ParsedSession
-	for i, f := range files {
-		s, err := ParseSession(f)
-		if err != nil {
-			if progress != nil {
-				progress(i+1, total)
-			}
-			continue // skip unparseable files
-		}
-		if len(s.Lines) == 0 {
-			if progress != nil {
-				progress(i+1, total)
-			}
-			continue
-		}
-		sessions = append(sessions, *s)
-		if progress != nil {
-			progress(i+1, total)
-		}
 	}
 	return sessions, nil
 }
@@ -200,6 +175,7 @@ func ParseSession(path string) (*ParsedSession, error) {
 	defer func() { _ = f.Close() }()
 
 	session := &ParsedSession{
+		Agent:      AgentClaude,
 		SourcePath: path,
 	}
 
