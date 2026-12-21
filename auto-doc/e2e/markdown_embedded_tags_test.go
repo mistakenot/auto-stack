@@ -85,7 +85,7 @@ outside target
 	if exit == 0 {
 		t.Fatalf("expected markdown scope mismatch, got clean output:\n%s", out)
 	}
-	if strings.Count(out, "LINK STALE: source changed, doc may need updating") != 2 {
+	if strings.Count(out, "why: code changed since the tag was written") != 2 {
 		t.Fatalf("expected two source mismatches, got:\n%s", out)
 	}
 
@@ -118,7 +118,7 @@ outside target
 	if exit == 0 {
 		t.Fatalf("expected mismatch for edit inside tagged section, got clean output:\n%s", out)
 	}
-	if strings.Count(out, "LINK STALE: source changed, doc may need updating") != 1 {
+	if strings.Count(out, "why: code changed since the tag was written") != 1 {
 		t.Fatalf("expected one section-scoped mismatch, got:\n%s", out)
 	}
 }

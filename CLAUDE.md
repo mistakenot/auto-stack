@@ -168,7 +168,7 @@ Use claud read tools to build heat maps of what files it's reading a lot, what d
 
 - Run `auto doc quickstart` before first use to learn the workflow.
 - Search docs with `auto doc search keyword <query>`.
-- Check doc freshness with `auto doc stale`, fix issues with `auto doc fix`.
+- Check doc and code-doc link freshness: run `auto doc fix` and follow each entry's action (`auto doc fixed` takes Markdown docs and .autodoc files only).
 - Link code to docs with `[autodoc()]` tags, or one `.autodoc` file per folder — run `auto doc quickstart` for details.
 
 **auto-web/docs**
@@ -210,6 +210,7 @@ Use claud read tools to build heat maps of what files it's reading a lot, what d
 
 **docs/how-to**
 
+- [How to Onboard a New Coding Agent](docs/how-to/onboard-a-coding-agent.md): End-to-end guide for bringing a new coding agent harness (Codex, OpenCode, Pi, or any other) to parity across auto-stack: research the agent, write a reference, build scrubbed fixtures, then ingest its Sessions, make them searchable, integrate hooks and locks, and run it under auto watch, with the tests each seam needs. Read when: adding support for a new coding agent to auto etl, auto search, hooks, locks or auto watch, or re-capturing an agent's behaviour after it is upgraded
 - [How to Set Up NTM for Multi-Agent Development](docs/how-to/set-up-ntm.md): Step-by-step guide to spawning planner and worker agent pools using NTM labels, adding workers on demand, and sending prompts to specific pools. Read when: setting up NTM tmux sessions, configuring planner/worker agent pools, or spawning multi-agent sessions with labels
 
 **docs/postmortems**
@@ -220,6 +221,7 @@ Use claud read tools to build heat maps of what files it's reading a lot, what d
 **docs/reference**
 
 - [Claude Code Project Files Schema](docs/reference/claude-project-files-schema.md): Reference for the on-disk JSONL file format produced by Claude Code sessions, covering directory structure, line types, content blocks, token usage, subagent files, and tool-results directories. Read when: parsing Claude Code session files or understanding ETL data
+- [Codex Home Directory Reference](docs/reference/codex-home-reference.md): Reference for the OpenAI Codex CLI home directory (~/.codex): every file and directory, the rollout session JSONL format, the SQLite stores, hooks configuration and trust, and the codex exec contract, with parser rules for ingesting Codex Sessions. Read when: parsing Codex session files, deciding what an ETL should read from ~/.codex, integrating Codex hooks, or launching Codex non-interactively
 - [Coding Agent Hooks — API Reference Links](docs/reference/coding-agents-hooks-reference.md): Upstream API reference links for the hook/plugin systems of Claude Code, Codex, and OpenCode. Read when: implementing or comparing hooks across AI coding agents
 
 **docs/research**

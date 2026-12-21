@@ -81,11 +81,9 @@ func rewriteMarkdownTagScopeHashes(filePath string) error {
 	if err != nil {
 		return err
 	}
-	lineEnding := "\n"
-	if strings.Contains(string(data), "\r\n") {
-		lineEnding = "\r\n"
-	}
-	content := strings.ReplaceAll(string(data), "\r\n", "\n")
+	// Split on "\n" only, so each line keeps its own "\r" and the file's line
+	// endings survive the rewrite unchanged (auto-6aon).
+	content := string(data)
 	lines := strings.Split(content, "\n")
 
 	for _, tag := range tags {
@@ -111,11 +109,7 @@ func rewriteMarkdownTagScopeHashes(filePath string) error {
 		lines[tag.Line-1] = strings.Replace(line, tag.ScopeHash, scopeHash, 1)
 	}
 
-	updated := strings.Join(lines, "\n")
-	if lineEnding == "\r\n" {
-		updated = strings.ReplaceAll(updated, "\n", "\r\n")
-	}
-	return os.WriteFile(filePath, []byte(updated), 0o644)
+	return os.WriteFile(filePath, []byte(strings.Join(lines, "\n")), 0o644)
 }
 
 func repoRootForFile(filePath string) string {
