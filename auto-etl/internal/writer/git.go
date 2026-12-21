@@ -22,6 +22,15 @@ func WriteGit(outputDir string, result *model.GitETLResult) error {
 		return nil
 	}
 
+	// Read-merge-write is only safe under one writer at a time: two overlapping
+	// runs would each merge their rows into the same partition and the second
+	// rename would drop the first's. Hold the output lock for the whole write.
+	unlock, err := lockOutput(outputDir)
+	if err != nil {
+		return fmt.Errorf("lock output dir: %w", err)
+	}
+	defer unlock()
+
 	// Write git_repositories (unpartitioned, read-merge-write by RepoID)
 	if len(result.Repositories) > 0 {
 		path := filepath.Join(outputDir, "git_repositories", "git_repositories.parquet")

@@ -1,9 +1,11 @@
 package writer
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mistakenot/auto-etl/internal/model"
@@ -151,6 +153,47 @@ func TestWritersRefuseToOverwriteAnUnreadablePartition(t *testing.T) {
 			data, rerr := os.ReadFile(path)
 			if rerr != nil || string(data) != junk {
 				t.Error("the unreadable partition was modified; it must be left untouched for inspection")
+			}
+		})
+	}
+}
+
+// Read-merge-write is only safe under one writer at a time. `auto etl run` is on
+// a */10 cron and overlaps manual runs trivially, so concurrent git, GitHub and
+// hooks writers into one partition must serialise rather than lose rows.
+func TestWritersConcurrentWritesDoNotLoseRows(t *testing.T) {
+	const writers = 8
+	for _, tc := range partitionCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var wg sync.WaitGroup
+			errs := make([]error, writers)
+			for i := range writers {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					errs[i] = tc.write(dir, fmt.Sprintf("r%d", i))
+				}(i)
+			}
+			wg.Wait()
+			for i, err := range errs {
+				if err != nil {
+					t.Fatalf("writer %d: %v", i, err)
+				}
+			}
+
+			ids, err := tc.ids(tc.path(dir))
+			if err != nil {
+				t.Fatalf("read back: %v", err)
+			}
+			got := make(map[string]bool, len(ids))
+			for _, id := range ids {
+				got[id] = true
+			}
+			for i := range writers {
+				if id := fmt.Sprintf("r%d", i); !got[id] {
+					t.Errorf("row %q lost to a concurrent write (have %d of %d)", id, len(got), writers)
+				}
 			}
 		})
 	}

@@ -26,6 +26,15 @@ func WriteGitHub(outputDir string, result *model.GitHubSyncResult) error {
 		return nil
 	}
 
+	// Read-merge-write is only safe under one writer at a time: two overlapping
+	// runs would each merge their rows into the same partition and the second
+	// rename would drop the first's. Hold the output lock for the whole write.
+	unlock, err := lockOutput(outputDir)
+	if err != nil {
+		return fmt.Errorf("lock output dir: %w", err)
+	}
+	defer unlock()
+
 	// Write pull_requests (monthly partitions, read-merge-write)
 	prPartitions := groupPRsByMonth(result.PullRequests)
 	for key, prs := range prPartitions {
