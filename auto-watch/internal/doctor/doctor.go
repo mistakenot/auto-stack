@@ -27,7 +27,7 @@ func Run(ctx context.Context, cwd string, backends []string) (string, []model.Do
 		checkDaemonUnit(),
 		checkHostConfig(),
 	}
-	if repoRoot, err := gitx.FindRepoRoot(cwd); err == nil {
+	if repoRoot, err := gitx.FindRepoRoot(ctx, cwd); err == nil {
 		checks = append(checks, checkProjectConfig(repoRoot, backends))
 	}
 	status := "ok"

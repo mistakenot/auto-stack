@@ -1,10 +1,12 @@
 package config_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mistakenot/auto-watch/internal/config"
 )
@@ -74,5 +76,46 @@ func TestValidateSettings(t *testing.T) {
 	// The message names every registered Backend, sorted.
 	if !strings.Contains(e.Message, "herdr, tmux") {
 		t.Fatalf("message should name the registered backends, got %q", e.Message)
+	}
+}
+
+// git_timeout is a positive Go duration; absent means the default. An invalid
+// value is a validation error that ResolveSettings turns into a start blocker
+// with a remediation naming the field.
+func TestGitTimeoutSetting(t *testing.T) {
+	if got := (config.Settings{}).GitTimeoutDuration(); got != config.DefaultGitTimeout {
+		t.Fatalf("absent git_timeout = %s, want the default %s", got, config.DefaultGitTimeout)
+	}
+	if got := (config.Settings{GitTimeout: "90s"}).GitTimeoutDuration(); got != 90*time.Second {
+		t.Fatalf("git_timeout 90s = %s", got)
+	}
+	for _, bad := range []string{"soon", "0s", "-5s", "30"} {
+		errs := config.ValidateSettings(config.Settings{GitTimeout: bad}, []string{"tmux"})
+		if len(errs) != 1 || errs[0].Code != "invalid_git_timeout" || errs[0].Field != "git_timeout" {
+			t.Fatalf("git_timeout %q: want one invalid_git_timeout error, got %+v", bad, errs)
+		}
+	}
+	if errs := config.ValidateSettings(config.Settings{GitTimeout: "2m"}, []string{"tmux"}); len(errs) != 0 {
+		t.Fatalf("git_timeout 2m: want no errors, got %+v", errs)
+	}
+
+	t.Setenv("HOME", t.TempDir())
+	writeSettings(t, `{"git_timeout":" 45s "}`)
+	settings, err := config.ResolveSettings([]string{"tmux"})
+	if err != nil {
+		t.Fatalf("ResolveSettings: %v", err)
+	}
+	if got := settings.GitTimeoutDuration(); got != 45*time.Second {
+		t.Fatalf("resolved git_timeout = %s, want 45s", got)
+	}
+
+	writeSettings(t, `{"git_timeout":"forever"}`)
+	_, err = config.ResolveSettings([]string{"tmux"})
+	var settingsErr *config.SettingsError
+	if !errors.As(err, &settingsErr) {
+		t.Fatalf("want a *config.SettingsError, got %T: %v", err, err)
+	}
+	if !strings.Contains(settingsErr.Message, "git_timeout") || !strings.Contains(settingsErr.Remediation, "git_timeout") {
+		t.Fatalf("settings error does not name git_timeout: %+v", settingsErr)
 	}
 }

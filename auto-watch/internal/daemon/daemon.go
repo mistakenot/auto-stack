@@ -80,6 +80,10 @@ type Service struct {
 	// global watch setting quarantine_after_failures). The streak itself lives
 	// in the store (see backoff.go), so it survives a daemon restart.
 	quarantineAfter int
+	// gitTimeout bounds each git command the daemon runs (the global watch
+	// setting git_timeout). git runs inline in the tick under dispatchMu, so
+	// an unbounded hung git would stall every Trigger on the Host.
+	gitTimeout time.Duration
 	// configWarningsSeen dedups repeated config_warning / validation events so the
 	// same warning is logged once rather than every tick. Guarded by dispatchMu.
 	configWarningsSeen map[string]bool
@@ -119,8 +123,24 @@ func New(db *store.Store, backends *backend.Registry, output io.Writer, now func
 		hub:                hub,
 		retentionDays:      defaultRetentionDays,
 		quarantineAfter:    DefaultQuarantineAfter,
+		gitTimeout:         gitx.DefaultTimeout,
 		configWarningsSeen: map[string]bool{},
 	}
+}
+
+// SetGitTimeout sets the bound on each git command the daemon runs. Zero or
+// less restores gitx.DefaultTimeout.
+func (s *Service) SetGitTimeout(d time.Duration) {
+	if d <= 0 {
+		d = gitx.DefaultTimeout
+	}
+	s.gitTimeout = d
+}
+
+// gitContext is the context every daemon git call runs under: each command is
+// bounded by the configured git timeout.
+func (s *Service) gitContext(ctx context.Context) context.Context {
+	return gitx.WithTimeout(ctx, s.gitTimeout)
 }
 
 // SetDefaultBackend sets the Host-level default Backend used for a TaskDef
@@ -540,7 +560,7 @@ func (s *Service) Reap(ctx context.Context) error {
 		}
 	}
 
-	pending, err := s.Store.ListPendingBefore(ctx, now.Add(-5*time.Minute))
+	pending, err := s.Store.ListPendingBefore(ctx, now.Add(-PendingStartTimeout))
 	if err != nil {
 		return err
 	}
@@ -757,96 +777,49 @@ func (s *Service) ReconcileOrphans(ctx context.Context) error {
 		return warn("", "orphan reconcile skipped: no instance id", map[string]any{"error": err.Error()})
 	}
 
-	owners := map[string]struct{}{}
-	if settingsPath, err := config.ProjectsPath(); err == nil {
-		if settings, err := config.LoadGlobalConfig(settingsPath); err == nil {
-			usable, _ := config.UsableGlobalConfig(settings)
-			for _, project := range usable.Projects {
-				owners[project.ID] = struct{}{}
-			}
-		}
-	}
 	runs, err := s.Store.ListRunsFiltered(ctx, nil)
 	if err != nil {
 		return err
 	}
-	type claim struct{ manager, target string }
-	claimed := map[claim]struct{}{}
+	projects := KnownProjects(runs)
+	projectIDs := make([]string, 0, len(projects))
+	for id := range projects {
+		projectIDs = append(projectIDs, id)
+	}
+	owner := func(projectID string) string {
+		tag, _ := s.sessionOwner(projectID)
+		return tag
+	}
+	orphans, failures := FindOrphanSessions(ctx, s.Backends, s.defaultBackend, runs, projectIDs, owner)
 	clean := true
-	for i := range runs {
-		run := &runs[i]
-		owners[run.ProjectID] = struct{}{}
-		switch run.State {
-		case model.RunRunning, model.RunPending:
-			if run.State == model.RunRunning {
-				claimed[claim{run.Backend, run.BackendTarget}] = struct{}{}
-			}
-			// Every active run also claims the session held under its name. For
-			// a pending run that is the only link; for a running run it covers a
-			// manager whose Target for the same run can change after Start (a
-			// herdr pane moved to another tab), which must not look like an orphan.
-			name := runner.ScheduledRunName(run.ID, run.TaskID)
-			backendName := run.Backend
-			if backendName == "" {
-				backendName = s.defaultBackend
-			}
-			b, ok := s.Backends.Get(backendName)
-			if !ok {
-				continue
-			}
-			owner, _ := s.sessionOwner(run.ProjectID)
-			binding, found, err := findOwnSession(ctx, b, name, owner)
-			if err != nil {
-				// Unknown whether this pending run holds a session: stop nothing
-				// this pass rather than risk ending it; the next tick retries.
-				return warn(run.ProjectID, "orphan reconcile could not look up an active run's session", map[string]any{"backend": b.Name(), "run_id": run.ID, "error": err.Error()})
-			}
-			if found {
-				claimed[claim{binding.Manager, binding.Target}] = struct{}{}
-			}
+	for _, failure := range failures {
+		if failure.Op == "find" {
+			// Unknown whether this active run holds a session: stop nothing
+			// this pass rather than risk ending it; the next tick retries.
+			return warn(failure.ProjectID, "orphan reconcile could not look up an active run's session", map[string]any{"backend": failure.Backend, "run_id": failure.RunID, "error": failure.Err.Error()})
+		}
+		clean = false
+		if logErr := warn(failure.ProjectID, "orphan reconcile could not list a backend's sessions", map[string]any{"backend": failure.Backend, "error": failure.Err.Error()}); logErr != nil {
+			return logErr
 		}
 	}
-
-	ownerIDs := make([]string, 0, len(owners))
-	for id := range owners {
-		ownerIDs = append(ownerIDs, id)
-	}
-	sort.Strings(ownerIDs)
-	for _, backendName := range s.Backends.Names() {
-		b, _ := s.Backends.Get(backendName)
-		for _, projectID := range ownerIDs {
-			// Only sessions tagged with this daemon's own instance are listed, so
-			// another daemon's sessions for the same Project, and untagged ones
-			// from an older build, are never seen here, let alone stopped.
-			owner, _ := s.sessionOwner(projectID)
-			held, err := b.List(ctx, owner)
-			if err != nil {
-				clean = false
-				if logErr := warn(projectID, "orphan reconcile could not list a backend's sessions", map[string]any{"backend": backendName, "error": err.Error()}); logErr != nil {
-					return logErr
-				}
-				break
+	for _, orphan := range orphans {
+		binding := orphan.Binding
+		b, _ := s.Backends.Get(orphan.Backend)
+		meta := map[string]any{"backend": binding.Manager, "target": binding.Target}
+		if err := b.Stop(ctx, binding); err != nil {
+			clean = false
+			meta["error"] = err.Error()
+			if logErr := warn(orphan.ProjectID, "orphan session could not be stopped", meta); logErr != nil {
+				return logErr
 			}
-			for _, binding := range held {
-				if _, ok := claimed[claim{binding.Manager, binding.Target}]; ok {
-					continue
-				}
-				meta := map[string]any{"backend": binding.Manager, "target": binding.Target}
-				if err := b.Stop(ctx, binding); err != nil {
-					clean = false
-					meta["error"] = err.Error()
-					if logErr := warn(projectID, "orphan session could not be stopped", meta); logErr != nil {
-						return logErr
-					}
-					continue
-				}
-				if logErr := s.logEvent(ctx, &store.EventInput{
-					Timestamp: now, Level: "warn", EventType: "orphan_session_stopped", ProjectID: projectID,
-					Message: fmt.Sprintf("stopped orphan session %s: no active run points at it", binding.Target), Metadata: meta,
-				}); logErr != nil {
-					return logErr
-				}
-			}
+			continue
+		}
+		if logErr := s.logEvent(ctx, &store.EventInput{
+			Timestamp: now, Level: "warn", EventType: "orphan_session_stopped", ProjectID: orphan.ProjectID,
+			Message: fmt.Sprintf("stopped orphan session %s: no active run points at it", binding.Target), Metadata: meta,
+		}); logErr != nil {
+			return logErr
 		}
 	}
 	s.orphansReconciled = clean
@@ -1110,7 +1083,7 @@ func (s *Service) Clean(ctx context.Context, force bool) error {
 		}
 	}
 
-	terminalRuns, err := s.Store.ListTerminalRunsOlderThan(ctx, now.Add(-24*time.Hour))
+	terminalRuns, err := s.Store.ListTerminalRunsOlderThan(ctx, now.Add(-WorktreeTTL))
 	if err != nil {
 		return err
 	}
@@ -1353,7 +1326,7 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 
 	currentSHA := ""
 	if trigger.OnlyIfBranchChanged != "" {
-		currentSHA, err = gitx.BranchHeadSHA(projectPath, trigger.OnlyIfBranchChanged)
+		currentSHA, err = gitx.BranchHeadSHA(s.gitContext(ctx), projectPath, trigger.OnlyIfBranchChanged)
 		if err != nil {
 			// A git failure resolving the branch (e.g. the branch no longer
 			// exists) must neither fire the Trigger nor abort the Project's other
@@ -1367,7 +1340,7 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 				ProjectID: projectID,
 				TriggerID: triggerID,
 				Message:   fmt.Sprintf("trigger %s: resolving branch %q failed; not firing", triggerID, trigger.OnlyIfBranchChanged),
-				Metadata:  map[string]any{"error": err.Error(), "branch": trigger.OnlyIfBranchChanged},
+				Metadata:  withGitTimeout(map[string]any{"error": err.Error(), "branch": trigger.OnlyIfBranchChanged}, err),
 			}); logErr != nil {
 				return logErr
 			}
@@ -1817,7 +1790,7 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 				return s.failRun(ctx, &run, "", err)
 			}
 		}
-		branch, err = gitx.DefaultBranch(run.ProjectPath)
+		branch, err = gitx.DefaultBranch(s.gitContext(ctx), run.ProjectPath)
 		if err != nil {
 			return s.failRun(ctx, &run, "", err)
 		}
@@ -1882,7 +1855,7 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 		case "claude":
 			// A worktree already at the run's path is an earlier attempt's: done.
 			if !isWorktree(worktreePath) {
-				if err := gitx.AddWorktree(run.ProjectPath, worktreePath, branch); err != nil {
+				if err := gitx.AddWorktree(s.gitContext(ctx), run.ProjectPath, worktreePath, branch); err != nil {
 					return s.failRun(ctx, &run, worktreePath, err)
 				}
 				if err := s.logEvent(ctx, &store.EventInput{
@@ -2095,16 +2068,29 @@ func (s *Service) failRun(ctx context.Context, run *model.RunRecord, worktreePat
 			TaskID:    run.TaskID,
 			RunID:     &run.ID,
 			Message:   runErr.Error(),
-			Metadata: map[string]any{
+			Metadata: withGitTimeout(map[string]any{
 				"resource_key": run.ResourceKey,
 				"error":        runErr.Error(),
 				"reason":       reasonStartFailed,
-			},
+			}, runErr),
 		}); logErr != nil {
 			recErr = errors.Join(recErr, logErr)
 		}
 	}
 	return errors.Join(wrapErr, recErr)
+}
+
+// withGitTimeout adds the timed-out git command, its timeout and the
+// remediation to a Watch Event's metadata when err is a git timeout, so the
+// event says which git call hung and what to do without parsing the message.
+func withGitTimeout(meta map[string]any, err error) map[string]any {
+	var timeoutErr *gitx.TimeoutError
+	if errors.As(err, &timeoutErr) {
+		meta["git_command"] = timeoutErr.Command()
+		meta["git_timeout"] = timeoutErr.Timeout.String()
+		meta["remediation"] = timeoutErr.Remediation()
+	}
+	return meta
 }
 
 func (s *Service) removeWorktree(ctx context.Context, run *model.RunRecord, reason string) error {
@@ -2118,7 +2104,7 @@ func (s *Service) removeWorktree(ctx context.Context, run *model.RunRecord, reas
 	// keep is logged once per run (Event lookup) and the worktree_path is left in
 	// place so retention also spares the row. A clean worktree is still removed on
 	// every path.
-	dirty, dirtyErr := gitx.IsDirty(run.WorktreePath)
+	dirty, dirtyErr := gitx.IsDirty(s.gitContext(ctx), run.WorktreePath)
 	if dirtyErr != nil || dirty {
 		seen, err := s.Store.CountRunEventsByType(ctx, run.ID, "worktree_kept_dirty")
 		if err != nil {
@@ -2131,6 +2117,7 @@ func (s *Service) removeWorktree(ctx context.Context, run *model.RunRecord, reas
 			}
 			if dirtyErr != nil {
 				meta["error"] = dirtyErr.Error()
+				meta = withGitTimeout(meta, dirtyErr)
 			}
 			if logErr := s.logEvent(ctx, &store.EventInput{
 				Timestamp: s.Now(),
@@ -2148,7 +2135,7 @@ func (s *Service) removeWorktree(ctx context.Context, run *model.RunRecord, reas
 		}
 		return nil
 	}
-	if err := gitx.RemoveWorktree(run.ProjectPath, run.WorktreePath); err != nil {
+	if err := gitx.RemoveWorktree(s.gitContext(ctx), run.ProjectPath, run.WorktreePath); err != nil {
 		return err
 	}
 	if err := s.logEvent(ctx, &store.EventInput{

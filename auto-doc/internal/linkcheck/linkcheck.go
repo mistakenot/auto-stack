@@ -104,6 +104,11 @@ func Check(tags []linkscan.Tag, docs []doctree.Entry) ([]LinkIssue, error) {
 	return issues, nil
 }
 
+// FormatTag renders a strict autodoc tag from its three parts.
+func FormatTag(docID, docHash, scopeHash string) string {
+	return fmt.Sprintf("[autodoc"+"(%s@%s, %s)]", docID, docHash, scopeHash)
+}
+
 // IssuesFromMalformed converts malformed scan findings into link issues.
 func IssuesFromMalformed(malformed []linkscan.MalformedTag) []LinkIssue {
 	issues := make([]LinkIssue, 0, len(malformed))

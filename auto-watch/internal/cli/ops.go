@@ -117,6 +117,7 @@ func newStartCmd(application *app.App) *cobra.Command {
 				return &ExitError{Code: 1, Err: err}
 			}
 			service.SetQuarantineAfter(watchSettings.QuarantineAfterFailures)
+			service.SetGitTimeout(watchSettings.GitTimeoutDuration())
 			if once {
 				if err := writePIDMetadata(); err != nil {
 					return &ExitError{Code: 1, Err: err}
@@ -245,7 +246,7 @@ func newStartCmd(application *app.App) *cobra.Command {
 			}()
 
 			// Tick loop.
-			ticker := time.NewTicker(60 * time.Second)
+			ticker := time.NewTicker(daemon.TickInterval)
 			defer ticker.Stop()
 			for {
 				select {
@@ -281,6 +282,7 @@ func newDoctorCmd(application *app.App) *cobra.Command {
 	var jsonOutput bool
 	var hookAddr string
 	var rpcAddr string
+	var invariants bool
 	cmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Check prerequisites, start blockers and daemon liveness, with ops stats",
@@ -288,6 +290,9 @@ func newDoctorCmd(application *app.App) *cobra.Command {
 			"and a stats block. Exits non-zero when any check is fail; stats never fail the command.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if invariants {
+				return runInvariants(cmd, application)
+			}
 			report := doctor.Diagnose(cmd.Context(), &doctor.Options{
 				CWD:      application.CWD,
 				Backends: application.Backends.Names(),
@@ -319,7 +324,34 @@ func newDoctorCmd(application *app.App) *cobra.Command {
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON")
 	cmd.Flags().StringVar(&hookAddr, "hook-addr", "", "hook-ingest address the daemon is started with (default: the installed unit's, else "+doctor.DefaultHookAddr+")")
 	cmd.Flags().StringVar(&rpcAddr, "rpc-addr", "", "RPC address the daemon is started with (default: the installed unit's, else the unix socket in the watch dir)")
+	cmd.Flags().BoolVar(&invariants, "invariants", false, "instead of the quick checks, compare the store with live sessions, worktrees and run dirs; JSON on stdout, non-zero exit on any violation")
+	cmd.MarkFlagsMutuallyExclusive("invariants", "hook-addr")
+	cmd.MarkFlagsMutuallyExclusive("invariants", "rpc-addr")
 	return cmd
+}
+
+// runInvariants runs `auto watch doctor --invariants`: a read-only comparison
+// of the store with the real world. It always prints JSON (the report is
+// evidence an agent attaches) and exits 1 when any invariant is violated; a
+// check that could not be evaluated is unknown and does not fail the command.
+func runInvariants(cmd *cobra.Command, application *app.App) error {
+	defaultBackend := ""
+	if settings, err := config.ResolveSettings(application.Backends.Names()); err == nil {
+		defaultBackend = settings.DefaultBackend
+	}
+	report := doctor.CheckInvariants(cmd.Context(), &doctor.InvariantOptions{
+		Backends:       application.Backends,
+		DefaultBackend: defaultBackend,
+		Now:            application.Now,
+	})
+	if err := textout.WriteJSON(cmd.OutOrStdout(), report); err != nil {
+		return &ExitError{Code: 1, Err: err}
+	}
+	if report.HasViolations() {
+		fmt.Fprintf(cmd.ErrOrStderr(), "%d invariant violation(s); each carries its remediation\n", len(report.Violations))
+		return &ExitError{Code: 1}
+	}
+	return nil
 }
 
 // writeDoctorStats prints the doctor's ops stats as a short text block. A stat
@@ -588,6 +620,11 @@ func newCleanCmd(application *app.App) *cobra.Command {
 			}
 			defer func() { _ = db.Close() }()
 			service := daemon.New(db, application.Backends, nil, application.Now, nil)
+			// Honour git_timeout when the settings are valid; otherwise the
+			// built-in default still bounds every git call clean makes.
+			if watchSettings, err := config.ResolveSettings(application.Backends.Names()); err == nil {
+				service.SetGitTimeout(watchSettings.GitTimeoutDuration())
+			}
 			if err := service.Clean(cmd.Context(), force); err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
@@ -648,7 +685,7 @@ func collectHealth(ctx context.Context, db *store.Store, now func() time.Time) (
 			RunID:     running[i].ID,
 		})
 	}
-	pending, err := db.OldPendingRuns(ctx, current.Add(-5*time.Minute))
+	pending, err := db.OldPendingRuns(ctx, current.Add(-daemon.PendingStartTimeout))
 	if err != nil {
 		return "", nil, err
 	}

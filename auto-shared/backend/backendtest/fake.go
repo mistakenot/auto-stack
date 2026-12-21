@@ -180,6 +180,11 @@ func (f *Fake) Status(_ context.Context, _ backend.Binding, runDir string) (back
 	return backend.Status{State: backend.StatusRunning}, nil
 }
 
+// Probe implements backend.Prober. Status never changes the fake.
+func (f *Fake) Probe(ctx context.Context, binding backend.Binding, runDir string) (backend.Status, error) {
+	return f.Status(ctx, binding, runDir)
+}
+
 // Stop implements backend.Backend.
 func (f *Fake) Stop(_ context.Context, binding backend.Binding) error {
 	f.mu.Lock()

@@ -36,7 +36,7 @@ func newInitCmd(application *app.App) *cobra.Command {
 				fmt.Fprintln(cmd.OutOrStdout(), "Created host.json.")
 			}
 
-			repoRoot, err := gitx.FindRepoRoot(application.CWD)
+			repoRoot, err := gitx.FindRepoRoot(cmd.Context(), application.CWD)
 			if err != nil {
 				fmt.Fprintln(cmd.OutOrStdout(), "Project setup skipped: current directory is not inside a git repo.")
 				return nil //nolint:nilerr // intentionally skip project setup when not in a git repo
@@ -73,7 +73,7 @@ func newInitCmd(application *app.App) *cobra.Command {
 				return &ExitError{Code: 1, Err: err}
 			}
 
-			remote, err := gitx.OriginRemote(repoRoot)
+			remote, err := gitx.OriginRemote(cmd.Context(), repoRoot)
 			if err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}

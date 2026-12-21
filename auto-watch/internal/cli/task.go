@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -201,7 +202,7 @@ func newTaskRunCmd(application *app.App) *cobra.Command {
 				return nil
 			}
 
-			branch, err := gitx.DefaultBranch(repoRoot)
+			branch, err := gitx.DefaultBranch(cmd.Context(), repoRoot)
 			if err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
@@ -209,10 +210,10 @@ func newTaskRunCmd(application *app.App) *cobra.Command {
 				return &ExitError{Code: 1, Err: err}
 			}
 			worktreePath := filepath.Join(config.WorktreesDir(repoRoot), fmt.Sprintf("manual-%d", time.Now().UnixNano()))
-			if err := gitx.AddWorktree(repoRoot, worktreePath, branch); err != nil {
+			if err := gitx.AddWorktree(cmd.Context(), repoRoot, worktreePath, branch); err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
-			defer func() { _ = gitx.RemoveWorktree(repoRoot, worktreePath) }()
+			defer func() { _ = gitx.RemoveWorktree(context.WithoutCancel(cmd.Context()), repoRoot, worktreePath) }()
 
 			prompt := runner.BuildPrompt(cfg.ID, "manual", "task-run", "manual:"+taskID, branch, task.Prompt)
 			if err := runner.RunForeground(cmd.Context(), worktreePath, task.Type, prompt, cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {

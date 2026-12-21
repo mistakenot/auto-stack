@@ -22,6 +22,8 @@ auto-cli/auto
 !auto-plan/internal/*/testdata/**
 !auto-plan/e2e/testdata/
 !auto-plan/e2e/testdata/**
+!auto-doc/e2e/testdata/
+!auto-doc/e2e/testdata/**
 !auto-watch/internal/testutil/fakegithub/testdata/
 
 # Credentials and secrets

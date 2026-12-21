@@ -2023,3 +2023,52 @@ func TestAddPluginEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+// TestDoctorFlagsLockIdentityStale: a lock entry whose ref (or state) lags its
+// commit — what update used to write when it floated a `latest` spec — is
+// reported under lock_identity with an `auto skill update` remediation and
+// flips ok; a consistent entry and a fresh unresolved (no commit) one are not.
+func TestDoctorFlagsLockIdentityStale(t *testing.T) {
+	root := t.TempDir()
+	writeSyncYAML(t, root, &skill.SkillsYAML{})
+	const oldSHA = "2edbc5b1b0dc91f74fcfa8fd8f7eaeb302e052ab"
+	const newSHA = "80d5f7b0127c7572ed9e9339937adbfd7240ffeb"
+	entry := func(ref, commit, state string) skill.LockEntry {
+		return skill.LockEntry{
+			Source: "github.com/example/skills", URL: "https://github.com/example/skills",
+			VersionSpec: "latest", Ref: ref, Commit: commit, Subpath: "skills/x", State: state,
+		}
+	}
+	writeSyncLock(t, root, map[string]skill.LockEntry{
+		"error-discovery": entry(oldSHA, newSHA, "resolved"),
+		"migrated":        entry("", newSHA, "unresolved"),
+		"clean":           entry(newSHA, newSHA, "resolved"),
+		"fresh":           entry("", "", "unresolved"),
+	})
+
+	stdout, _, code := runCLI(t, "--root", root, "doctor")
+	if code == 0 {
+		t.Fatalf("doctor with a stale lock ref must exit non-zero\nstdout:\n%s", stdout)
+	}
+	report := decodeJSONMap(t, stdout)
+	items, ok := report["lock_identity"].([]any)
+	if !ok || len(items) != 2 {
+		t.Fatalf("expected two lock_identity items, got: %v", report["lock_identity"])
+	}
+	first, _ := items[0].(map[string]any)
+	second, _ := items[1].(map[string]any)
+	if first["name"] != "error-discovery" || first["ref"] != oldSHA || first["commit"] != newSHA || first["code"] != "lock_identity_stale" {
+		t.Fatalf("unexpected first item: %v", first)
+	}
+	if hint, _ := first["hint"].(string); !strings.Contains(hint, "auto skill update error-discovery") {
+		t.Fatalf("expected an update remediation, got hint %q", hint)
+	}
+	if second["name"] != "migrated" || second["state"] != "unresolved" {
+		t.Fatalf("unexpected second item: %v", second)
+	}
+
+	stdout, _, _ = runCLI(t, "--root", root, "doctor", "--text")
+	if !strings.Contains(stdout, "lock identity (ref/state lag commit): 2") {
+		t.Fatalf("expected a lock identity section in text output, got:\n%s", stdout)
+	}
+}

@@ -28,6 +28,7 @@ A run's execution is **pluggable**, not welded to tmux. The daemon drives every 
 - `Find` returns the Binding of the run started under a name (`runner.ScheduledRunName`) if the manager still holds it; `List` returns every run the manager holds for an owner (the `StartSpec.Owner` a run was started with — the daemon passes `<project id>@<instance id>`, see "Crash-safe worker start"; tmux stores it as the `@auto_owner` session option, herdr query-escaped in the pane's ownership tag). No such run, and no running manager, are an empty result, never an error. A run whose command exited but whose session the manager kept is still found until `Stop`.
 - `StartSpec` also carries `ProjectPath` (the Project's primary checkout, where `WorkDir` may be a worktree of it), `Label` (a display name) and `AgentSessionID` (see below). tmux ignores all three; they exist for adapters with a visible surface.
 - `backend.Annotator` is an optional capability, found by type assertion: `Annotate(ctx, binding, state, message)` pushes a display state (`working` | `blocked` | `done` | `failed`) for a run. tmux does not implement it; herdr does. The daemon calls it when a run starts and when it reaches a terminal state, best-effort: its error is discarded and never fails or changes a run. Liveness always comes from `Status`, never from what was annotated.
+- `backend.Prober` is an optional capability, found by type assertion: `Probe(ctx, binding, runDir)` reports the same liveness as `Status` but never changes the manager (tmux's `Status` kills a session left with a dead pane; `Probe` leaves it). tmux and herdr implement it. Read-only callers (`doctor --invariants`) use it, never `Status`; a Backend without it is `unknown` there.
 - `backend.ErrStartUncertain` is returned by `Start` alongside a valid `Binding` when the adapter created a run but could not confirm the launched command is alive. The caller records the binding and lets `Status` and the deadline own it, so a possibly-live command is never re-dispatched.
 
 ### The shared completion contract
@@ -53,7 +54,7 @@ Exit semantics are identical across adapters because the wrapper, not the adapte
 
 1. Add **one new file** in `auto-shared/backend` (e.g. `ntm.go`) with a type implementing `backend.Backend`. It is stdlib-only — `auto-shared/go.mod` carries no `require`, so no third-party imports.
 2. Implement `Start` / `Status` / `Stop` liveness plus `Find` / `List` — the completion contract (`WriteLaunchScript` / `ReadExit`, the atomic exit-code file) is shared, so the adapter never re-implements exit handling.
-3. For an interactive pane manager that can accept input (ntm, herdr), also implement the optional `backend.TextSender` interface (`SendText(ctx, binding, text)`); it is discovered by type assertion. A manager that can show run state implements the optional `backend.Annotator` the same way. (It is deliberately not named `Sender`, which would collide with mail's caller-identity `Sender`.)
+3. For an interactive pane manager that can accept input (ntm, herdr), also implement the optional `backend.TextSender` interface (`SendText(ctx, binding, text)`); it is discovered by type assertion. A manager that can show run state implements the optional `backend.Annotator` the same way. Implement the optional `backend.Prober` (`Probe`, read-only liveness) too, or `doctor --invariants` reports that Backend's running runs as unknown. (It is deliberately not named `Sender`, which would collide with mail's caller-identity `Sender`.)
 4. Register it in `app.New` by passing it to `backend.NewRegistry(&backend.Tmux{}, &backend.Ntm{}, ...)`. No daemon changes are needed; a `TaskDef` selects it by name.
 
 ### TaskDef `backend` and `timeout`
@@ -67,13 +68,19 @@ Both are set with `auto watch task create --timeout <duration> --backend <name>`
 
 ### Host default: `default_backend`
 
-`~/.auto/watch/settings.json` (`config.SettingsPath()`, optional) holds Host-level watch settings. Its one field today:
+`~/.auto/watch/settings.json` (`config.SettingsPath()`, optional) holds Host-level watch settings: `default_backend` (below), `quarantine_after_failures` (see "Failure backoff and quarantine") and `git_timeout` (see "git timeout").
 
 ```json
 { "default_backend": "tmux" }
 ```
 
 A TaskDef with no `backend` field runs on this Backend; a TaskDef's own `backend` always wins; with neither, tmux. The Backend is never auto-detected. The daemon reads the setting once at `auto watch start`, so restart the daemon after changing it. An unknown value stops the start with an `unknown_backend` error naming the registered Backends and the file to fix. `auto watch doctor` reports the same error as its failing `watch_settings` check: both call `config.ResolveSettings`, the one load-and-validate path, so they cannot drift.
+
+### git timeout: `git_timeout`
+
+Every git command (all of it goes through `runGitWithOutput` in `internal/gitx`) runs under `exec.CommandContext` with a per-command deadline and `GIT_TERMINAL_PROMPT=0`, so a hung git (network fetch, credential prompt, lock wait) is killed instead of stalling the dispatch tick, which runs git inline under `dispatchMu`. Each gitx function takes a `ctx`; `gitx.WithTimeout(ctx, d)` sets the per-command bound, else `gitx.DefaultTimeout` (60s) applies. The daemon wraps every call in `Service.gitContext`, bounded by the global watch setting `git_timeout` (a positive Go duration in `~/.auto/watch/settings.json`, e.g. `{"git_timeout": "2m"}`; read once at `auto watch start` and by `auto watch clean`; an invalid value stops the start and fails doctor's `watch_settings` check through `config.ResolveSettings`).
+
+A timeout is a `*gitx.TimeoutError` naming the command, the directory and the remediation. It fails only the dispatch that hit it: in a claude start (`DefaultBranch`, `AddWorktree`) it goes through `failRun`, so a `task_failed` Watch Event and the normal backoff; for an `onlyIfBranchHasChanged` cron it is the Trigger's `system_warning` and the Trigger is skipped this tick; in `IsDirty` the worktree is kept (`worktree_kept_dirty`). Those events carry `git_command`, `git_timeout` and `remediation` in their metadata. A fallback chain (`DefaultBranch`, `OriginRemote`) stops at the first timeout rather than paying one per fallback, and a caller's cancellation is returned as `context.Canceled`, never as a timeout.
 
 ### Agent Session id
 
@@ -145,7 +152,7 @@ A TaskDef's failure streak is stored per (Project, TaskDef) in the `task_failure
 **Start blockers.** Every condition that makes `auto watch start` exit is a `fail` check, so a restart loop under systemd (`Restart=always`) is explained without the daemon running:
 
 - `settings`, `host_config` — the project registry and Host config (the start preflight's fatal checks).
-- `watch_settings` — `~/.auto/watch/settings.json` unreadable, `default_backend` naming an unregistered Backend, or a negative `quarantine_after_failures`. Same message and remediation as the start (`config.ResolveSettings`).
+- `watch_settings` — `~/.auto/watch/settings.json` unreadable, `default_backend` naming an unregistered Backend, a negative `quarantine_after_failures`, or a `git_timeout` that is not a positive duration. Same message and remediation as the start (`config.ResolveSettings`).
 - `watch_dir` — `~/.auto/watch` (or its nearest existing ancestor) is not a writable directory.
 - `instance_id` — the store's instance id file (`<db path>.instance-id`) exists but cannot be read or is malformed. `auto watch start` exits on the same condition with the same message (both call `store.ReadInstanceID`); a file not generated yet is ok.
 - `store` — the store cannot be opened or its schema read. A store that does not exist yet is `ok` (start creates it).
@@ -168,6 +175,18 @@ A TaskDef's failure streak is stored per (Project, TaskDef) in the `task_failure
 - `backoff.task_defs` — TaskDefs inside a failure-backoff window right now (read from `task_failure_state`). `quarantined` — `total` and `task_defs`, each with `project_id`, `task_id`, `task_failures`, `quarantined_at` and the `remediation` command. Both are `null` on a store from before schema v5 (doctor never migrates).
 - `projects` — `registered`, `usable`, `skipped`.
 
+**Invariants.** `auto watch doctor --invariants` replaces the quick checks with a read-only comparison of the store against the real world, as evidence an agent can attach: JSON on stdout always (`{status, checked_at, checks, violations}`), exit 1 on any violation. Each check is `ok` | `violated` | `unknown`; a Backend call that errors (a flaky tmux or herdr) or a locked store is `unknown`, reported but never a violation. Each violation is the shared validate() shape (`code`, `path`, `field`, `message`, `value`) plus `run_id`, `project_id`, `task_id` and `remediation`. It never stops, removes or fixes anything (`internal/doctor/invariants.go`).
+
+- `running_runs_live` — `running_run_session_lost`: the Backend's read-only `Probe` reports the session gone with no exit recorded, past the 2m lost grace plus a tick. `running_run_past_deadline`: still running a tick after its deadline. A recorded exit not yet reaped is ok.
+- `pending_runs_fresh` — `pending_run_stale`: pending longer than `daemon.PendingStartTimeout` (5m, the point at which Reap ends it) plus a tick.
+- `single_active_run` — `duplicate_active_run`: two active runs for one (Project, TaskDef, resource key).
+- `orphan_sessions` — `orphan_session`: a session carrying this store's owner tag that no active run claims. It is the startup reconcile's own lookup (`daemon.FindOrphanSessions`), read-only, run twice so a run starting mid-check is not reported.
+- `orphan_worktrees` — `orphan_worktree`: a directory under a known Project's `.auto/watch/worktrees/` that no run row names.
+- `orphan_run_dirs` — `orphan_run_dir`: a numeric `~/.auto/watch/runs/<id>` with no row (the daemon only sweeps these after 24h).
+- `expired_worktrees` — `expired_worktree`: a run that ended longer than `daemon.WorktreeTTL` (24h) plus a tick ago still has its worktree on disk, unless the daemon kept it on purpose: a `worktree_kept_dirty` Event, or, since event retention can prune that Event before the next tick logs it again, a dirty `git status` (the question the daemon asks). A worktree git cannot read is `unknown`.
+
+Locks are out of scope: interactive Workers hold them with no run row. The timing constants (`TickInterval`, `PendingStartTimeout`, `WorktreeTTL`, `LostGrace`) live in `internal/daemon/orphans.go` and are shared with Reap, Clean and `auto watch health`.
+
 `auto watch health` stays the runtime-warning command. New doctor checks go in `internal/doctor` (`diagnose.go` start blockers, `liveness.go`, `stats.go`); when a new fail-fast is added to `newStartCmd`, add its check there too.
 
 ## Debugging a failed run
@@ -181,18 +200,18 @@ cat "$(auto watch run get <id> | jq -r .output_path)"
 
 `run get` carries `output_tail` for a quick look and `output_path` for the full captured stdout/stderr; `failure_reason` and `exit_code` classify what went wrong.
 
-<!-- autodoc: start -->
 ## Fake GitHub for tests
 
 `internal/testutil/fakegithub` is an in-memory fake of the GitHub REST API (PR list, PR, issue timeline) for tests of anything that polls GitHub. Inject state through its domain verbs (`OpenPR`, `Review`, `Merge`, …) rather than writing the watch store, and read what the code under test asked for from `Requests()`. It has ETags, pagination, rate-limit headers, a settable clock and fault modes (500, rate limits, hang, stale, slow). Go tests use `fakegithub.Start(t)`; the Docker harness can run `internal/testutil/fakegithub/cmd/fakegithub`, which serves the same verbs over HTTP under `/_control`. Test infrastructure only: product code must not import it. See [its README](internal/testutil/fakegithub/README.md) for the verbs, the fault modes and how to add a verb or endpoint.
 
+<!-- autodoc: start -->
 ## Documentation Index
 
 *Auto-generated by `autodoc`. Do not edit manually.*
 
 - Run `auto doc quickstart` before first use to learn the workflow.
 - Search docs with `auto doc search keyword <query>`.
-- Check doc freshness with `auto doc stale`, fix issues with `auto doc fix`.
+- Check doc and code-doc link freshness: run `auto doc fix` and follow each entry's action (`auto doc fixed` takes Markdown docs and .autodoc files only).
 - Link code to docs with `[autodoc()]` tags, or one `.autodoc` file per folder — run `auto doc quickstart` for details.
 
 **auto-watch/docs**
