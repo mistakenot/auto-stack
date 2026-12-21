@@ -87,7 +87,9 @@ func Validate(a Allowlist) []ValidationError {
 			add("path_not_relative", "path", "path must be repo-relative, as printed with the finding", e.Path)
 		}
 		if e.Fingerprint != "" && !fingerprintRE.MatchString(e.Fingerprint) {
-			add("invalid_fingerprint", "fingerprint", "fingerprint must be 16 lowercase hex characters, as printed with the finding", e.Fingerprint)
+			// A malformed fingerprint may be a secret pasted in place of
+			// its hash: report a redacted preview, never the value.
+			add("invalid_fingerprint", "fingerprint", "fingerprint must be 16 lowercase hex characters, as printed with the finding", preview(e.Fingerprint))
 		}
 		if strings.TrimSpace(e.Reason) == "" {
 			add("required", "reason", "reason is required: say why this value is safe to commit", "")

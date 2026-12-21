@@ -44,6 +44,12 @@ func ScanDiff(r io.Reader) ([]Finding, error) {
 			file, inHunk = "", false
 		case !inHunk && strings.HasPrefix(line, "+++ "):
 			name := strings.TrimPrefix(line, "+++ ")
+			// Git ends an unquoted name containing a space with a tab
+			// separator ("+++ b/some dir/id_rsa\t"); a quoted name never has
+			// one, and a literal tab in a name forces quoting.
+			if !strings.HasPrefix(name, `"`) {
+				name = strings.TrimSuffix(name, "\t")
+			}
 			if name == "/dev/null" {
 				file = ""
 				break

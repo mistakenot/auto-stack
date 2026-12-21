@@ -190,6 +190,12 @@ func TestScanDiff(t *testing.T) {
 		"similarity index 100%",
 		"rename from local.env",
 		"rename to svc/.env",
+		"diff --git a/some dir/id_rsa b/some dir/id_rsa",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/some dir/id_rsa\t",
+		"@@ -0,0 +1 @@",
+		"+ordinary text",
 		"diff --git a/store.p12 b/store.p12",
 		"new file mode 100644",
 		"Binary files /dev/null and b/store.p12 differ",
@@ -207,6 +213,7 @@ func TestScanDiff(t *testing.T) {
 	want := []string{
 		"app/config.go:5:github-token",
 		"dir/we\tird.pem:1:private-key",
+		"some dir/id_rsa:0:ssh-private-key-file",
 		"store.p12:0:keystore-file",
 		"svc/.env:0:env-file",
 	}
@@ -257,6 +264,13 @@ func TestAllowlistValidate(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("validation errors\n got %q\nwant %q", got, want)
+	}
+
+	// A secret pasted into the fingerprint field is never echoed back.
+	pasted := j("gh", "p_", fake(41, 36, alnum))
+	_, errs = ParseAllowlist([]byte(`{"entries": [{"rule": "github-token", "path": "x", "fingerprint": "` + pasted + `", "reason": "r"}]}`))
+	if len(errs) != 1 || errs[0].Code != "invalid_fingerprint" || strings.Contains(errs[0].Value+errs[0].Error(), pasted[4:]) {
+		t.Errorf("pasted secret in fingerprint: got %+v, want one redacted invalid_fingerprint error", errs)
 	}
 
 	if _, errs := ParseAllowlist([]byte(`{"entries": [{"rule": "github-token", "path": "x", "reason": "r", "paths": "y"}]}`)); len(errs) != 1 || errs[0].Code != "invalid_json" {
