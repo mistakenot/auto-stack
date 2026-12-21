@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	gh "github.com/google/go-github/v72/github"
+
+	"github.com/mistakenot/auto-etl/internal/model"
 )
 
 func makeMergedPR(number int, mergedAt, updatedAt string) *gh.PullRequest { //nolint:unparam // test helper
@@ -252,5 +254,48 @@ func TestParsePRNumber(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("parsePRNumber(%q) = %d, want %d", tt.input, got, tt.want)
 		}
+	}
+}
+
+// A failed write must leave the sync state unsaved: saving it would mark the
+// fetched PRs synced, and a synced PR is never fetched again, so its rows would
+// be lost for good.
+func TestFetchAll_FailedWriteDoesNotAdvanceSyncState(t *testing.T) {
+	mock := &MockClient{
+		PullRequests: []*gh.PullRequest{
+			makeMergedPR(1, "2026-04-01T12:00:00Z", "2026-04-01T12:00:00Z"),
+		},
+	}
+
+	dir := t.TempDir()
+	repoRef := RepoRef{Owner: "owner", Repo: "repo", GitRemote: "https://github.com/owner/repo.git"}
+	writeErr := errors.New("partition unreadable")
+	cfg := FetchConfig{
+		HostID:        "test-host",
+		SyncStatePath: filepath.Join(dir, "sync-state.json"),
+		Write:         func(*model.GitHubSyncResult) error { return writeErr },
+	}
+
+	if _, _, err := FetchAll(context.Background(), mock, []RepoRef{repoRef}, cfg); !errors.Is(err, writeErr) {
+		t.Fatalf("FetchAll error = %v, want the write error", err)
+	}
+
+	state := LoadSyncState(cfg.SyncStatePath)
+	if info, ok := state.GetRepo("owner/repo").PRs["owner/repo#1"]; ok && info.Synced {
+		t.Error("PR 1 was marked synced although its write failed; it would never be fetched again")
+	}
+
+	// With a working write the same fetch now goes through and is recorded.
+	var written int
+	cfg.Write = func(r *model.GitHubSyncResult) error { written = len(r.PullRequests); return nil }
+	if _, _, err := FetchAll(context.Background(), mock, []RepoRef{repoRef}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if written != 1 {
+		t.Errorf("retry wrote %d PRs, want 1", written)
+	}
+	state = LoadSyncState(cfg.SyncStatePath)
+	if info, ok := state.GetRepo("owner/repo").PRs["owner/repo#1"]; !ok || !info.Synced {
+		t.Error("PR 1 should be marked synced after a successful write")
 	}
 }
