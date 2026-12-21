@@ -10,9 +10,10 @@ import (
 )
 
 // The golden output was produced by the Claude-only pipeline BEFORE the agent
-// seam existed (auto-cb5.2). Carrying the agent through the pipeline and adding
-// Codex discovery must not change a single byte of what a Claude-only input
-// produces. Regenerate only for an intended output change:
+// seam existed (auto-cb5.2, golden committed in fa79f51). Carrying the agent
+// through the pipeline and adding Codex discovery must not change a single byte
+// of what a Claude-only input produces — even with a Codex tree discovered
+// beside it. Regenerate only for an intended output change:
 //
 //	UPDATE_GOLDEN=1 go test ./cmd -run TestClaudeOnlyOutputIsByteIdentical
 func TestClaudeOnlyOutputIsByteIdentical(t *testing.T) {
@@ -31,7 +32,7 @@ func TestClaudeOnlyOutputIsByteIdentical(t *testing.T) {
 	t.Chdir(work)
 	copyClaudeFixtures(t, fixtures, "claude")
 
-	runGoldenSessionETL(t, "claude", "out")
+	runGoldenSessionETL(t, "claude", "out", filepath.Join(fixtures, "codex"))
 
 	got := parquetTree(t, "out")
 	if os.Getenv("UPDATE_GOLDEN") != "" {
