@@ -68,9 +68,9 @@ Pretty-print all discovered doc files with title and summary in a unified repo-r
 
 ## ` + "`auto doc stale`" + `
 
-List files where the hash doesn't match content, or files missing required frontmatter fields.
+List files where the hash doesn't match content, or files missing required frontmatter fields, and count code-doc link issues (stale, orphaned or malformed tags and ` + "`" + `.autodoc` + "`" + ` files). A quick check: for one line per to-do with its action, run ` + "`" + `auto doc fix` + "`" + `.
 
-**Text output:** Same tree as ` + "`tree`" + `, but stale files show "Stale" in red instead of summary. Error count and remediation hint printed to stderr.
+**Text output:** Same tree as ` + "`" + `tree` + "`" + `, but stale files show "Stale" in red instead of summary. Counts and remediation hints are printed to stderr, including ` + "`" + `N link issue(s); run auto doc fix for details` + "`" + `.
 
 **JSON output (` + "`--json`" + `):**
 ` + "```json" + `
@@ -81,42 +81,59 @@ List files where the hash doesn't match content, or files missing required front
 
 **Issue types:** ` + "`missing_frontmatter`" + `, ` + "`stale_hash`" + `, ` + "`default_title`" + `
 
-**Exit codes:** 0 = no stale files, 1 = stale files found.
+**Exit codes:** 0 = all clean, 1 = stale docs or link issues found. The same with ` + "`" + `--json` + "`" + `, where stdout stays the array of stale docs and link issues are counted on stderr.
 
 ---
 
 ## ` + "`auto doc fix`" + `
 
-Scan for all documentation and code-link issues, output instructions for an AI agent to fix them.
+Scan for all documentation and code-link issues and print one self-contained line per to-do: a label, the location and the action. The lines survive ` + "`" + `grep` + "`" + `, ` + "`" + `head` + "`" + ` and ` + "`" + `tail` + "`" + `: ` + "`" + `grep STALE` + "`" + ` gives the complete list of stale docs and links.
 
 **What it checks:**
-- Missing frontmatter (no title/summary/hash)
-- Stale hash (content changed since last ` + "`auto doc fixed`" + `)
-- Default/empty title
-- ` + "`[autodoc(...)]`" + ` code tag and ` + "`.autodoc`" + ` folder link issues: doc hash mismatch, scope hash mismatch, both mismatch, orphaned tags, malformed tags
-- Advisory ` + "`folder_link_suggestion`" + `: folders where 2+ files, or files spread across 2+ direct subfolders, carry inline tags to the same doc (never the repo root for a spread; not covered by a ` + "`.autodoc`" + ` in that folder or an ancestor). Never fails ` + "`fix`" + ` on its own.
+- Files that an older ` + "`" + `auto doc fixed` + "`" + ` damaged (a non-Markdown file starting with an autodoc front matter block): ` + "`" + `DAMAGED <path>:1-5 → <repair>` + "`" + `
+- Missing frontmatter, stale hash, default/empty title, summary or read_when: ` + "`" + `DOC STALE <doc> → … run: auto doc fixed <doc>` + "`" + `
+- ` + "`" + `[autodoc` + `(...)]` + "`" + ` code tags and ` + "`" + `.autodoc` + "`" + ` folder links: doc hash mismatch, scope hash mismatch, both (` + "`" + `LINK STALE` + "`" + `), orphaned tags (` + "`" + `LINK ORPHANED` + "`" + `), malformed and self-referencing tags (` + "`" + `LINK ERROR` + "`" + `)
+- Advisory folder link suggestions: folders where 2+ files, or files spread across 2+ direct subfolders, carry inline tags to the same doc (never the repo root for a spread; not covered by a ` + "`" + `.autodoc` + "`" + ` in that folder or an ancestor). One summary line in text; the full list in ` + "`" + `--json` + "`" + `. Never fails ` + "`" + `fix` + "`" + ` on its own.
+
+**Text output:**
+` + "```" + `
+DOC STALE   docs/notes.md  → review title and summary against the content, then run: auto doc fixed docs/notes.md
+
+REVIEW docs/greeting.md  (2 stale link(s): read it once, against all of these changes)
+LINK STALE  pkg/.autodoc:1  → review docs/greeting.md, then run: auto doc fixed pkg/.autodoc
+  why: code under pkg/ changed since the tag was written; tag was [autodoc` + `(<id>@<old>, <old>)]
+  diff: c=$(git log -1 --format=%h -S'<old tag>' -- pkg/.autodoc) && git diff $c -- pkg/
+LINK STALE  src/greet.ts:1  → review docs/greeting.md, then hand-edit tag to [autodoc` + `(<id>@<doc hash>, <scope hash>)] (do not run auto doc fixed on this file)
+  …
+Summary: 1 stale doc(s), 2 stale link(s) across 1 doc(s) to review
+Workflow: review the doc against the change → edit the doc if needed → auto doc fixed <doc.md> → refresh links (hand-edit inline tags to the printed tag; auto doc fixed <folder>/.autodoc for folder links) → rerun auto doc fix until clean
+auto doc fixed accepts Markdown docs and .autodoc files only; inline tags are edited by hand. After docs change: auto doc agents
+Guide: auto doc quickstart
+` + "```" + `
+
+Stale links are grouped under one ` + "`" + `REVIEW <doc>` + "`" + ` header per doc, so each doc is read once against all its changes. Each entry has a ready-to-run diff command. When the linked doc is itself stale, the entry says to fix the doc first, then rerun ` + "`" + `fix` + "`" + ` for the tag's new hashes. The sub-agent grouping hint appears only above 5 stale docs. The last four lines are always the footer.
 
 **Behavior:**
 - Auto-assigns 8-char hex doc IDs to files missing them
-- Groups doc issues into parallel batches (based on ` + "`parallelism`" + ` config)
-- Outputs step-by-step markdown instructions per file
 
-**JSON output (` + "`--json`" + `):**
+**JSON output (` + "`" + `--json` + "`" + `):** paths are repo-relative. ` + "`" + `action` + "`" + ` is the text printed after the arrow; ` + "`" + `command` + "`" + ` is set for docs and ` + "`" + `.autodoc` + "`" + ` files; ` + "`" + `new_tag` + "`" + ` is set for inline tags (edited by hand).
 ` + "```json" + `
 [
-  {"type": "stale_hash", "path": "docs/auth.md", "details": "Hash does not match content"},
-  {"type": "orphaned_tag", "path": "src/main.go", "details": "Tag at line 10: doc=deadbeef@cafebabe scope=12345678"},
-  {"type": "folder_link_suggestion", "path": "pkg/cache", "details": "2 files in 1 folder(s) link doc deadbeef inline (pkg/cache/lru.go, pkg/cache/ttl.go); advisory: replace with one pkg/cache/.autodoc"}
+  {"type": "stale_hash", "path": "docs/auth.md", "details": "Hash does not match content", "action": "review title and summary against the content, then run: auto doc fixed docs/auth.md", "command": "auto doc fixed docs/auth.md"},
+  {"type": "both_mismatch", "path": "src/main.go", "line": 10, "details": "Tag at line 10: doc=deadbeef@cafebabe scope=12345678", "action": "review docs/auth.md, then hand-edit tag to …", "doc_path": "docs/auth.md", "current_doc_hash": "11223344", "current_scope_hash": "55667788", "new_tag": "[autodoc` + `(deadbeef@11223344, 55667788)]"},
+  {"type": "folder_link_suggestion", "path": "pkg/cache", "details": "2 files in 1 folder(s) link doc deadbeef inline; advisory: replace with one pkg/cache/.autodoc", "files": ["pkg/cache/lru.go", "pkg/cache/ttl.go"]}
 ]
 ` + "```" + `
 
-**Exit codes:** 0 on success (even with issues), non-zero if malformed tags found.
+**Exit codes:** 0 = clean (folder link suggestions alone never fail), 1 = issues found. The same with ` + "`" + `--json` + "`" + `.
 
 ---
 
 ## ` + "`auto doc fixed <filepath>`" + `
 
-Recalculate and write the hash for a single doc file. Also updates the search index if one exists.
+Recalculate and write the hash for a single Markdown doc file. Also updates the search index if one exists.
+
+**Accepted inputs:** auto doc fixed accepts Markdown docs and .autodoc files only, inside the repository. Anything else (source, data or binary files, paths outside the repo) is refused before anything is written: exit 1, nothing on stdout (also with ` + "`" + `--json` + "`" + `), the file untouched. Inline tags in source files are refreshed by hand, so for each ` + "`" + `[autodoc` + `(...)]` + "`" + ` tag in a refused file the error prints ` + "`" + `<path>:<line>  edit tag to <new tag>` + "`" + `, names the covering ` + "`" + `<folder>/.autodoc` + "`" + ` if any, and ends with "then rerun: auto doc fix". Workflow: review the doc against the change → edit the doc if needed → auto doc fixed <doc.md> → refresh links → rerun auto doc fix until clean.
 
 **Hash algorithm:** Sort frontmatter keys alphabetically (excluding ` + "`hash`" + ` and ` + "`id`" + `), concatenate values, append body, take first 8 chars of MD5 hex digest.
 
@@ -131,7 +148,7 @@ Recalculate and write the hash for a single doc file. Also updates the search in
 {"path": "pkg/cache/.autodoc", "updated": [{"line": 1, "docId": "deadbeef", "oldTag": "[autodoc` + `(deadbeef@00000000, 00000000)]", "newTag": "[autodoc` + `(deadbeef@11223344, 55667788)]"}]}
 ` + "```" + `
 
-**Exit codes:** 0 on success, 1 if a folder link file has unknown doc ids or malformed lines.
+**Exit codes:** 0 on success, 1 if the input is refused, or a folder link file has unknown doc ids or malformed lines.
 
 ---
 

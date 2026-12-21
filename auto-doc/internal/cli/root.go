@@ -126,7 +126,15 @@ func newTreeCmd() *cobra.Command {
 func newStaleCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "stale",
-		Short: "List files with incorrect or missing hashes",
+		Short: "List docs with incorrect or missing hashes, and count stale code-doc links",
+		Long: `List docs whose hash does not match their content or that miss front matter
+fields, in tree form, and count code-doc link issues (stale, orphaned or
+malformed [autodoc(...)] tags and .autodoc files).
+
+stale is a quick check; for one line per to-do with the action, run auto doc fix.
+
+Exit codes: 0 = all clean, 1 = stale docs or link issues found (same with --json).
+With --json, stdout is the array of stale docs; link issues are counted on stderr.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, cwd, err := loadConfig()
 			if err != nil {
@@ -137,21 +145,34 @@ func newStaleCmd() *cobra.Command {
 				return err
 			}
 			result := commands.CheckStale(entries)
-			if !result.HasStale {
-				if jsonOutput {
-					fmt.Println("[]")
-				} else {
-					fmt.Println("No stale files found.")
+			// Links are found with git ls-files; outside a git work tree
+			// there is nothing to scan, as before.
+			linkCount := 0
+			if commands.InGitWorkTree(cwd) {
+				links, err := commands.CollectLinkIssues(cwd, entries)
+				if err != nil {
+					return err
 				}
-				return nil
+				linkCount = len(links.Issues)
 			}
+
 			if jsonOutput {
 				if err := commands.StaleOutputJSON(os.Stdout, result.StaleFiles); err != nil {
 					return err
 				}
-			} else {
+			} else if !result.HasStale && linkCount == 0 {
+				fmt.Println("No stale files found.")
+			} else if result.HasStale {
 				commands.StaleOutput(os.Stdout, entries, result.StaleFiles, ".")
+			}
+			if !result.HasStale && linkCount == 0 {
+				return nil
+			}
+			if result.HasStale {
 				fmt.Fprintf(os.Stderr, "\n%d stale file(s). Run `auto doc fix` to see instructions.\n", len(result.StaleFiles))
+			}
+			if linkCount > 0 {
+				fmt.Fprintf(os.Stderr, "%d link issue(s); run auto doc fix for details\n", linkCount)
 			}
 			os.Exit(1)
 			return nil
@@ -202,7 +223,25 @@ func newAgentsCmd() *cobra.Command {
 func newFixCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "fix",
-		Short: "Output instructions to fix documentation issues",
+		Short: "List every doc and code-doc link issue, one line per to-do with its action",
+		Long: `List every documentation and code-doc link issue as one self-contained line:
+a label, the location and the action, e.g.
+
+  DOC STALE   docs/other.md  → review title and summary against the content, then run: auto doc fixed docs/other.md
+  LINK STALE  pkg/.autodoc:1  → review docs/other.md, then run: auto doc fixed pkg/.autodoc
+  LINK STALE  src/greet.ts:1  → review docs/greeting.md, then hand-edit tag to [autodoc` + "(<id>@<doc hash>, <scope hash>)" + `] (do not run auto doc fixed on this file)
+
+Lines survive grep, head and tail: grep STALE gives the whole to-do list, and
+the last four lines are the counts, the workflow, what fixed accepts and a
+pointer to the guide. Stale links are grouped by doc so each doc is reviewed
+once. fix also assigns missing doc ids.
+
+Workflow: ` + commands.WorkflowLine + `
+` + commands.FixedAcceptsLine + `; inline tags are edited by hand.
+
+Exit codes: 0 = clean (advisory folder link suggestions never fail), 1 = issues
+found. The same with --json, whose entries carry repo-relative paths, action,
+command (docs and .autodoc files) and new_tag (inline tags).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, cwd, err := loadConfig()
 			if err != nil {
@@ -213,7 +252,11 @@ func newFixCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return commands.FixOutputJSON(os.Stdout, result.Damaged, result.DocIssues, result.LinkIssues, result.FolderSuggestions)
+				if err := commands.FixOutputJSON(os.Stdout, result); err != nil {
+					return err
+				}
+				// Same exit code as text mode: 1 when issues exist.
+				return result.Err()
 			}
 			return commands.Fix(os.Stdout, cwd, cfg.DocsDir, cfg.Parallelism, cfg.AgentFiles, cfg.Ignores)
 		},
@@ -322,9 +365,24 @@ func newDoctorCmd() *cobra.Command {
 
 func newFixedCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "fixed <filepath>",
-		Short: "Recalculate the hash for a doc file, or refresh a .autodoc folder link file",
-		Args:  cobra.ExactArgs(1),
+		Use:   "fixed <doc.md | folder/.autodoc>",
+		Short: "Recalculate the hash for a Markdown doc, or refresh a .autodoc folder link file",
+		Long: commands.FixedAcceptsLine + `, inside the repository.
+
+  auto doc fixed docs/auth.md        write the doc's current hash (run it after reviewing the doc)
+  auto doc fixed pkg/auth/.autodoc   rewrite every tag in the folder link to the current hashes
+
+Anything else (source, data or binary files, paths outside the repository) is
+refused before anything is written, with the file left untouched. Inline
+[autodoc` + "(...)" + `] tags in source files are edited by hand: the refusal prints the
+correct new tag for each tag in the file, with its line number.
+
+Workflow: ` + commands.WorkflowLine + `
+
+Exit codes: 0 = written, 1 = refused input, missing file, or a .autodoc with
+unknown doc ids or malformed lines (the other tags are still refreshed). The
+same with --json; a refusal prints nothing on stdout.`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path := args[0]
 			cwd, err := os.Getwd()

@@ -245,7 +245,7 @@ func TestE2EFixReportsDamagedFile(t *testing.T) {
 	if exit == 0 {
 		t.Fatalf("expected fix to fail on a damaged file:\n%s", out)
 	}
-	want := "DAMAGED src/broken.ts:1-5"
+	want := "DAMAGED     src/broken.ts:1-5  → "
 	if !strings.Contains(out, want) || !strings.Contains(out, "git restore -- src/broken.ts") {
 		t.Fatalf("expected %q with a repair hint:\n%s", want, out)
 	}

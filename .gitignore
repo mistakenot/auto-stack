@@ -20,6 +20,8 @@ auto-cli/auto
 !auto-plan/internal/*/testdata/**
 !auto-plan/e2e/testdata/
 !auto-plan/e2e/testdata/**
+!auto-doc/e2e/testdata/
+!auto-doc/e2e/testdata/**
 
 # Credentials and secrets
 *.env

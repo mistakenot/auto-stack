@@ -1,5 +1,5 @@
 ---
-hash: "e10a19c1"
+hash: "66524771"
 id: "e8d3cf9c"
 read_when: "implementing two-way freshness checking between code and documentation"
 summary: "Implementation details for two-way code-doc freshness checks in autodoc."
@@ -159,6 +159,8 @@ Ambiguity-free mutation policy: ID write-through is the only automatic file muta
 
 ### Output format for link issues
 
+> **Superseded (auto-0bna.1).** `fix` now prints one self-contained line per to-do, `<LABEL> <location>  → <action>`, because agents read it through `grep`, `head` and `tail`. Stale links are grouped under a `REVIEW <doc>` header per doc, each inline-tag entry prints the full new tag (`hand-edit tag to [autodoc(…)]`, in all three mismatch states), `.autodoc` entries print `run: auto doc fixed <folder>/.autodoc`, and detail lines carry `why:` and a ready-to-run `diff:`. The last four lines are a footer (counts, workflow, what `fixed` accepts, guide). The golden file `auto-doc/e2e/testdata/golden/fix_text.golden` is the reference. The blocks below are the original design, kept for the status semantics.
+
 Each issue type gets a distinct block:
 
 **Scope hash mismatch** (code changed):
@@ -232,9 +234,7 @@ Link issues are NOT grouped by parallelism — they are listed sequentially afte
 
 ## 5. Modified Command: `stale`
 
-`stale` remains doc-only. It does not check code links. Rationale: `stale` is a fast, focused check for doc hash correctness. Link checking requires `git ls-files` + file I/O across the whole repo, which is a different performance profile. The `fix` command handles both.
-
-No changes to `stale`.
+`stale` lists stale docs and, since auto-0bna.1, also counts code-doc link issues in its exit code (`N link issue(s); run auto doc fix for details` on stderr), using the same non-mutating `CollectLinkIssues` scan as `fix`. Rationale for the change: the quickstart and the generated agent index told agents to verify with `stale`, so a repo with only stale links passed. `stale` still prints no per-link detail; `fix` gives one line per to-do. Outside a git work tree the link count is skipped.
 
 ---
 

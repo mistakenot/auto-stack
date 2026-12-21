@@ -28,10 +28,9 @@ func TestFolderLinkLifecycle(t *testing.T) {
 	}
 	out := buf.String()
 	for _, want := range []string{
-		"LINK STALE: both folder files and doc changed since last sync",
-		"location:  pkg/cache/.autodoc:2",
-		"every code file under pkg/cache/ (recursive)",
-		"auto doc fixed pkg/cache/.autodoc",
+		"LINK STALE  pkg/cache/.autodoc:2  → review docs/cache.md, then run: auto doc fixed pkg/cache/.autodoc",
+		"why: doc and code under pkg/cache/ changed since the tag was written",
+		"git diff $c -- pkg/cache/ docs/cache.md",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("fix output missing %q:\n%s", want, out)
@@ -71,7 +70,7 @@ func TestFolderLinkLifecycle(t *testing.T) {
 	if err := Fix(&buf, ws.Dir, "docs", 2, nil, nil); err == nil {
 		t.Fatal("expected stale after code edit")
 	}
-	if !strings.Contains(buf.String(), "LINK STALE: files under a folder link changed, doc may need updating") {
+	if !strings.Contains(buf.String(), "why: code under pkg/cache/ changed since the tag was written") {
 		t.Fatalf("missing scope stale block:\n%s", buf.String())
 	}
 }
@@ -116,12 +115,12 @@ func TestFixSuggestsFolderLinks(t *testing.T) {
 
 	var buf bytes.Buffer
 	_ = Fix(&buf, ws.Dir, "docs", 2, nil, nil)
-	if !strings.Contains(buf.String(), "FOLDER LINK: 2 files in pkg/cache/ link doc deadbeef") {
+	if !strings.Contains(buf.String(), "FOLDER LINK (optional): pkg/cache/ (doc deadbeef, 2 files)") {
 		t.Fatalf("missing suggestion text:\n%s", buf.String())
 	}
 
 	buf.Reset()
-	if err := FixOutputJSON(&buf, result.Damaged, result.DocIssues, result.LinkIssues, result.FolderSuggestions); err != nil {
+	if err := FixOutputJSON(&buf, result); err != nil {
 		t.Fatal(err)
 	}
 	var issues []FixIssueJSON
@@ -214,8 +213,7 @@ func TestFixSuggestsSiblingSpreadText(t *testing.T) {
 	_ = Fix(&buf, ws.Dir, "docs", 2, nil, nil)
 	out := buf.String()
 	for _, want := range []string{
-		"FOLDER LINK: 2 files across 2 folders under svc/internal/ link doc deadbeef",
-		"svc/internal/.autodoc would also cover untagged files and folders under svc/internal/",
+		"FOLDER LINK (optional): svc/internal/ (doc deadbeef, 2 files across 2 folders)",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q:\n%s", want, out)

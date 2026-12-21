@@ -40,6 +40,12 @@ func RepoRoot(dir string) string {
 	return resolvePath(root)
 }
 
+// InGitWorkTree reports whether dir is inside a git work tree.
+func InGitWorkTree(dir string) bool {
+	out, err := exec.Command("git", "-C", dir, "rev-parse", "--is-inside-work-tree").Output()
+	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
 func resolvePath(p string) string {
 	abs, err := filepath.Abs(p)
 	if err != nil {
