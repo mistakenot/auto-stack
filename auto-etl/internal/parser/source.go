@@ -66,6 +66,35 @@ type AgentStats struct {
 	Failed   int // files the parser could not read
 	Empty    int // files that parsed to no lines
 	NoParser int // files skipped because the agent has no parser yet
+
+	// SkippedFiles lists every file the parser could not read, with why.
+	// Nothing is skipped silently: the run summary prints these, and
+	// auto etl doctor reports them as files skipped by the parser.
+	SkippedFiles []SkippedFile
+	// SkippedLines lists every parsed file that had lines left out because
+	// they were not valid JSON, with how many.
+	SkippedLines []SkippedLines
+}
+
+// SkippedFile is one Session file the parser could not read.
+type SkippedFile struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+// SkippedLines is one Session file that parsed with some lines left out.
+type SkippedLines struct {
+	Path  string `json:"path"`
+	Lines int    `json:"lines"`
+}
+
+// TotalSkippedLines sums SkippedLines over every file.
+func (a *AgentStats) TotalSkippedLines() int {
+	n := 0
+	for _, s := range a.SkippedLines {
+		n += s.Lines
+	}
+	return n
 }
 
 // ScanStats holds per-agent counts for one scan, keyed by agent.
@@ -94,7 +123,8 @@ func Discover(sources []Source) ([]SourceFile, error) {
 }
 
 // ParseFiles parses discovered files with their source's parser. Unparseable
-// and empty files are skipped, as are files of an agent with no parser. An
+// and empty files are skipped, as are files of an agent with no parser; an
+// unparseable file is recorded with its reason in the agent's SkippedFiles. An
 // optional progress callback is invoked after each file.
 func ParseFiles(sources []Source, files []SourceFile, onProgress ...ProgressFunc) ([]ParsedSession, ScanStats) {
 	var progress ProgressFunc
@@ -121,9 +151,13 @@ func ParseFiles(sources []Source, files []SourceFile, onProgress ...ProgressFunc
 			st.NoParser++
 		case err != nil:
 			st.Failed++
+			st.SkippedFiles = append(st.SkippedFiles, SkippedFile{Path: f.Path, Reason: err.Error()})
 		case len(s.Lines) == 0:
 			st.Empty++
 		default:
+			if s.SkippedLines > 0 {
+				st.SkippedLines = append(st.SkippedLines, SkippedLines{Path: f.Path, Lines: s.SkippedLines})
+			}
 			s.Agent = f.Agent
 			sessions = append(sessions, *s)
 			st.Parsed++

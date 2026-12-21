@@ -252,3 +252,29 @@ func TestParseSessionSetsClaudeAgent(t *testing.T) {
 		t.Fatalf("Agent = %q, want claude", s.Agent)
 	}
 }
+
+// auto-dkq.1: a file the parser cannot read is never skipped silently. It is
+// listed with its reason, and lines lost from parsed files are listed too.
+func TestParseFilesRecordsSkips(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.jsonl")
+	if err := os.WriteFile(good, []byte("{\"type\":\"user\",\"sessionId\":\"s1\"}\nnot json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "gone.jsonl")
+	src := ClaudeSource(dir)
+	sessions, stats := ParseFiles([]Source{src}, []SourceFile{
+		{Agent: AgentClaude, Path: good},
+		{Agent: AgentClaude, Path: missing},
+	})
+	if len(sessions) != 1 {
+		t.Fatalf("sessions = %d, want 1", len(sessions))
+	}
+	st := stats[AgentClaude]
+	if st.Failed != 1 || len(st.SkippedFiles) != 1 || st.SkippedFiles[0].Path != missing || st.SkippedFiles[0].Reason == "" {
+		t.Fatalf("SkippedFiles = %+v (failed %d), want %s with a reason", st.SkippedFiles, st.Failed, missing)
+	}
+	if len(st.SkippedLines) != 1 || st.SkippedLines[0].Path != good || st.TotalSkippedLines() != 1 {
+		t.Fatalf("SkippedLines = %+v, want 1 line in %s", st.SkippedLines, good)
+	}
+}

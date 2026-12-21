@@ -1,13 +1,17 @@
 package parser
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/mistakenot/auto-etl/internal/jsonl"
 )
 
 // ParsedSession holds all parsed data from a single JSONL session file.
@@ -22,6 +26,9 @@ type ParsedSession struct {
 	Model           string
 	SourcePath      string
 	Lines           []ParsedLine
+	// SkippedLines counts lines that were not valid JSON and were left out
+	// of Lines. Their SourceLineIndex values are absent from Lines.
+	SkippedLines int
 }
 
 // ParsedLine represents a single parsed line from a JSONL file.
@@ -179,17 +186,24 @@ func ParseSession(path string) (*ParsedSession, error) {
 		SourcePath: path,
 	}
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024) // 1MB buffer
-
-	var lineIndex int
+	reader := jsonl.NewReader(f)
 	var rawSessionID string
 
-	for scanner.Scan() {
+	for {
+		raw, lineIndex, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read %s line %d: %w", path, lineIndex+1, err)
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue // a blank line is not a record
+		}
 		var line rawLine
-		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
-			lineIndex++
-			continue // skip malformed lines
+		if err := json.Unmarshal(raw, &line); err != nil {
+			session.SkippedLines++
+			continue // skip the malformed line, never the file
 		}
 
 		// Extract session metadata from any line that has it
@@ -244,11 +258,6 @@ func ParseSession(path string) (*ParsedSession, error) {
 		}
 
 		session.Lines = append(session.Lines, parsed)
-		lineIndex++
-	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan %s: %w", path, err)
 	}
 
 	// Assign session ID: subagents use agentId, parents use raw sessionId
