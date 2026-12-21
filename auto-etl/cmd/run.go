@@ -18,6 +18,7 @@ import (
 	gitextract "github.com/mistakenot/auto-etl/internal/git"
 	ghclient "github.com/mistakenot/auto-etl/internal/github"
 	hooksingest "github.com/mistakenot/auto-etl/internal/hooks"
+	"github.com/mistakenot/auto-etl/internal/model"
 	"github.com/mistakenot/auto-etl/internal/parser"
 	"github.com/mistakenot/auto-etl/internal/progress"
 	"github.com/mistakenot/auto-etl/internal/transform"
@@ -351,6 +352,18 @@ func runGitHubSync(ctx context.Context, hostID string, remotes map[string]string
 	fetchCfg := ghclient.FetchConfig{
 		HostID:        hostID,
 		SyncStatePath: ghclient.SyncStatePath(),
+		// The write happens inside FetchAll, before it saves the sync state, so
+		// a failed write leaves the cursor where it was.
+		Write: func(result *model.GitHubSyncResult) error {
+			writeStart := time.Now()
+			if err := writer.WriteGitHub(outputDir, result); err != nil {
+				return fmt.Errorf("write github: %w", err)
+			}
+			if debug {
+				fmt.Fprintf(os.Stderr, "[debug] github write: %s\n", time.Since(writeStart))
+			}
+			return nil
+		},
 	}
 
 	if ctx == nil {
@@ -360,23 +373,12 @@ func runGitHubSync(ctx context.Context, hostID string, remotes map[string]string
 	if debug {
 		phaseStart = time.Now()
 	}
-	result, summary, err := ghclient.FetchAll(ctx, client, repos, fetchCfg)
+	_, summary, err := ghclient.FetchAll(ctx, client, repos, fetchCfg)
 	if err != nil {
 		return fmt.Errorf("github sync: %w", err)
 	}
 	if debug {
-		fmt.Fprintf(os.Stderr, "[debug] github fetch: %s\n", time.Since(phaseStart))
-	}
-
-	// Write parquet output
-	if debug {
-		phaseStart = time.Now()
-	}
-	if err := writer.WriteGitHub(outputDir, result); err != nil {
-		return fmt.Errorf("write github: %w", err)
-	}
-	if debug {
-		fmt.Fprintf(os.Stderr, "[debug] github write: %s\n", time.Since(phaseStart))
+		fmt.Fprintf(os.Stderr, "[debug] github fetch+write: %s\n", time.Since(phaseStart))
 	}
 
 	// Print summary

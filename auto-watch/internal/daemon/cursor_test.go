@@ -409,7 +409,7 @@ func TestBranchChangedCronDedupedTaskOwesFireAndDrains(t *testing.T) {
 		t.Fatalf("process-a runs = %d, want 1 (branch unchanged, no rerun)", n)
 	}
 	// Sanity: the branch head is what the cursor recorded.
-	if _, err := gitx.BranchHeadSHA(repoRoot, "main"); err != nil {
+	if _, err := gitx.BranchHeadSHA(context.Background(), repoRoot, "main"); err != nil {
 		t.Fatalf("branch head sha: %v", err)
 	}
 }

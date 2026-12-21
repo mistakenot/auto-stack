@@ -46,7 +46,7 @@ func TestCleanWorktreeIdempotent(t *testing.T) {
 
 	// A real worktree so the first Clean actually removes it.
 	worktreePath := filepath.Join(config.WorktreesDir(repoRoot), "old-run")
-	if err := gitx.AddWorktree(repoRoot, worktreePath, "main"); err != nil {
+	if err := gitx.AddWorktree(context.Background(), repoRoot, worktreePath, "main"); err != nil {
 		t.Fatalf("AddWorktree: %v", err)
 	}
 
@@ -167,13 +167,13 @@ func TestRunRetentionPruneEmptyRuntimeDir(t *testing.T) {
 func dirtyWorktree(t *testing.T, repoRoot, name string) string {
 	t.Helper()
 	wt := filepath.Join(config.WorktreesDir(repoRoot), name)
-	if err := gitx.AddWorktree(repoRoot, wt, "main"); err != nil {
+	if err := gitx.AddWorktree(context.Background(), repoRoot, wt, "main"); err != nil {
 		t.Fatalf("AddWorktree: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(wt, "dirty.txt"), []byte("uncommitted\n"), 0o644); err != nil {
 		t.Fatalf("dirty worktree: %v", err)
 	}
-	if dirty, err := gitx.IsDirty(wt); err != nil || !dirty {
+	if dirty, err := gitx.IsDirty(context.Background(), wt); err != nil || !dirty {
 		t.Fatalf("expected a dirty worktree, IsDirty=%v err=%v", dirty, err)
 	}
 	return wt
@@ -411,7 +411,7 @@ func TestRemoveWorktreeRemovesCleanWorktree(t *testing.T) {
 
 	// A clean worktree (added, nothing written).
 	cleanWt := filepath.Join(config.WorktreesDir(repoRoot), "clean-ttl")
-	if err := gitx.AddWorktree(repoRoot, cleanWt, "main"); err != nil {
+	if err := gitx.AddWorktree(context.Background(), repoRoot, cleanWt, "main"); err != nil {
 		t.Fatalf("AddWorktree: %v", err)
 	}
 	terminalRunWithWorktree(t, db, repoRoot, "review", cleanWt,

@@ -203,3 +203,38 @@ func TestUpdateHash(t *testing.T) {
 		t.Errorf("Hash = %q, want %q", doc.Hash, expected)
 	}
 }
+
+func TestFirstLineEnding(t *testing.T) {
+	cases := map[string]string{
+		"a\nb\r\n":   "\n",
+		"a\r\nb\n":   "\r\n",
+		"":           "\n",
+		"no newline": "\n",
+		"\n":         "\n",
+	}
+	for in, want := range cases {
+		if got := FirstLineEnding([]byte(in)); got != want {
+			t.Errorf("FirstLineEnding(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestUpdateHashKeepsBodyBytes checks the body is written byte for byte: a
+// file with mixed line endings must not be normalised to CRLF (auto-6aon).
+func TestUpdateHashKeepsBodyBytes(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "doc.md")
+	body := "\nline one\r\nline two\nline three\r\n"
+	if err := os.WriteFile(p, []byte("---\nhash: \"00000000\"\nsummary: \"S\"\ntitle: \"T\"\n---\n"+body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateHash(p); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(string(data), "\n---\n"+body) {
+		t.Fatalf("body bytes changed: %q", data)
+	}
+}

@@ -67,13 +67,19 @@ Both are set with `auto watch task create --timeout <duration> --backend <name>`
 
 ### Host default: `default_backend`
 
-`~/.auto/watch/settings.json` (`config.SettingsPath()`, optional) holds Host-level watch settings. Its one field today:
+`~/.auto/watch/settings.json` (`config.SettingsPath()`, optional) holds Host-level watch settings: `default_backend` (below), `quarantine_after_failures` (see "Failure backoff and quarantine") and `git_timeout` (see "git timeout").
 
 ```json
 { "default_backend": "tmux" }
 ```
 
 A TaskDef with no `backend` field runs on this Backend; a TaskDef's own `backend` always wins; with neither, tmux. The Backend is never auto-detected. The daemon reads the setting once at `auto watch start`, so restart the daemon after changing it. An unknown value stops the start with an `unknown_backend` error naming the registered Backends and the file to fix. `auto watch doctor` reports the same error as its failing `watch_settings` check: both call `config.ResolveSettings`, the one load-and-validate path, so they cannot drift.
+
+### git timeout: `git_timeout`
+
+Every git command (all of it goes through `runGitWithOutput` in `internal/gitx`) runs under `exec.CommandContext` with a per-command deadline and `GIT_TERMINAL_PROMPT=0`, so a hung git (network fetch, credential prompt, lock wait) is killed instead of stalling the dispatch tick, which runs git inline under `dispatchMu`. Each gitx function takes a `ctx`; `gitx.WithTimeout(ctx, d)` sets the per-command bound, else `gitx.DefaultTimeout` (60s) applies. The daemon wraps every call in `Service.gitContext`, bounded by the global watch setting `git_timeout` (a positive Go duration in `~/.auto/watch/settings.json`, e.g. `{"git_timeout": "2m"}`; read once at `auto watch start` and by `auto watch clean`; an invalid value stops the start and fails doctor's `watch_settings` check through `config.ResolveSettings`).
+
+A timeout is a `*gitx.TimeoutError` naming the command, the directory and the remediation. It fails only the dispatch that hit it: in a claude start (`DefaultBranch`, `AddWorktree`) it goes through `failRun`, so a `task_failed` Watch Event and the normal backoff; for an `onlyIfBranchHasChanged` cron it is the Trigger's `system_warning` and the Trigger is skipped this tick; in `IsDirty` the worktree is kept (`worktree_kept_dirty`). Those events carry `git_command`, `git_timeout` and `remediation` in their metadata. A fallback chain (`DefaultBranch`, `OriginRemote`) stops at the first timeout rather than paying one per fallback, and a caller's cancellation is returned as `context.Canceled`, never as a timeout.
 
 ### Agent Session id
 
@@ -145,7 +151,7 @@ A TaskDef's failure streak is stored per (Project, TaskDef) in the `task_failure
 **Start blockers.** Every condition that makes `auto watch start` exit is a `fail` check, so a restart loop under systemd (`Restart=always`) is explained without the daemon running:
 
 - `settings`, `host_config` — the project registry and Host config (the start preflight's fatal checks).
-- `watch_settings` — `~/.auto/watch/settings.json` unreadable, `default_backend` naming an unregistered Backend, or a negative `quarantine_after_failures`. Same message and remediation as the start (`config.ResolveSettings`).
+- `watch_settings` — `~/.auto/watch/settings.json` unreadable, `default_backend` naming an unregistered Backend, a negative `quarantine_after_failures`, or a `git_timeout` that is not a positive duration. Same message and remediation as the start (`config.ResolveSettings`).
 - `watch_dir` — `~/.auto/watch` (or its nearest existing ancestor) is not a writable directory.
 - `instance_id` — the store's instance id file (`<db path>.instance-id`) exists but cannot be read or is malformed. `auto watch start` exits on the same condition with the same message (both call `store.ReadInstanceID`); a file not generated yet is ok.
 - `store` — the store cannot be opened or its schema read. A store that does not exist yet is `ok` (start creates it).
@@ -181,18 +187,18 @@ cat "$(auto watch run get <id> | jq -r .output_path)"
 
 `run get` carries `output_tail` for a quick look and `output_path` for the full captured stdout/stderr; `failure_reason` and `exit_code` classify what went wrong.
 
-<!-- autodoc: start -->
 ## Fake GitHub for tests
 
 `internal/testutil/fakegithub` is an in-memory fake of the GitHub REST API (PR list, PR, issue timeline) for tests of anything that polls GitHub. Inject state through its domain verbs (`OpenPR`, `Review`, `Merge`, …) rather than writing the watch store, and read what the code under test asked for from `Requests()`. It has ETags, pagination, rate-limit headers, a settable clock and fault modes (500, rate limits, hang, stale, slow). Go tests use `fakegithub.Start(t)`; the Docker harness can run `internal/testutil/fakegithub/cmd/fakegithub`, which serves the same verbs over HTTP under `/_control`. Test infrastructure only: product code must not import it. See [its README](internal/testutil/fakegithub/README.md) for the verbs, the fault modes and how to add a verb or endpoint.
 
+<!-- autodoc: start -->
 ## Documentation Index
 
 *Auto-generated by `autodoc`. Do not edit manually.*
 
 - Run `auto doc quickstart` before first use to learn the workflow.
 - Search docs with `auto doc search keyword <query>`.
-- Check doc freshness with `auto doc stale`, fix issues with `auto doc fix`.
+- Check doc and code-doc link freshness: run `auto doc fix` and follow each entry's action (`auto doc fixed` takes Markdown docs and .autodoc files only).
 - Link code to docs with `[autodoc()]` tags, or one `.autodoc` file per folder — run `auto doc quickstart` for details.
 
 **auto-watch/docs**

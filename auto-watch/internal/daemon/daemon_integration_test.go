@@ -427,7 +427,7 @@ func TestCleanRemovesExpiredTerminalWorktrees(t *testing.T) {
 		t.Fatalf("migrate store: %v", err)
 	}
 	worktreePath := filepath.Join(config.WorktreesDir(repoRoot), "old-run")
-	if err := gitx.AddWorktree(repoRoot, worktreePath, "main"); err != nil {
+	if err := gitx.AddWorktree(context.Background(), repoRoot, worktreePath, "main"); err != nil {
 		t.Fatalf("AddWorktree failed: %v", err)
 	}
 	runID, err := db.ReserveRun(context.Background(), &store.ReserveRunInput{
