@@ -12,7 +12,6 @@ import (
 	"github.com/datadyne-io/autodoc/internal/config"
 	"github.com/datadyne-io/autodoc/internal/doctree"
 	"github.com/datadyne-io/autodoc/internal/frontmatter"
-	"github.com/datadyne-io/autodoc/internal/linkscan"
 	"github.com/mistakenot/auto-shared/update"
 	"github.com/mistakenot/auto-shared/version"
 	"github.com/spf13/cobra"
@@ -26,6 +25,10 @@ func NewRootCmd() *cobra.Command {
 		Use:   "doc",
 		Short: "Documentation management for AI coding agents",
 		Long:  "auto doc helps AI coding agents find, navigate and manage documentation in a repository.",
+		// Errors are printed once by the caller (Execute or the umbrella
+		// binary); a usage dump would bury the remediation hint.
+		SilenceErrors: true,
+		SilenceUsage:  true,
 	}
 
 	rootCmd.Version = version.Version
@@ -210,7 +213,7 @@ func newFixCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return commands.FixOutputJSON(os.Stdout, result.DocIssues, result.LinkIssues, result.FolderSuggestions)
+				return commands.FixOutputJSON(os.Stdout, result.Damaged, result.DocIssues, result.LinkIssues, result.FolderSuggestions)
 			}
 			return commands.Fix(os.Stdout, cwd, cfg.DocsDir, cfg.Parallelism, cfg.AgentFiles, cfg.Ignores)
 		},
@@ -332,7 +335,17 @@ func newFixedCmd() *cobra.Command {
 				path = filepath.Join(cwd, path)
 			}
 
-			if linkscan.IsFolderLinkPath(path) {
+			cfg, _, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			// Validate before anything is written: Markdown docs and
+			// .autodoc files only (auto-6aon).
+			kind, err := commands.CheckFixedInput(path, args[0], cwd, cfg.DocsDir, cfg.Ignores)
+			if err != nil {
+				return err
+			}
+			if kind == commands.FixedInputFolderLink {
 				return runFixedFolderLink(path, args[0])
 			}
 

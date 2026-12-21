@@ -121,7 +121,7 @@ func TestFixSuggestsFolderLinks(t *testing.T) {
 	}
 
 	buf.Reset()
-	if err := FixOutputJSON(&buf, result.DocIssues, result.LinkIssues, result.FolderSuggestions); err != nil {
+	if err := FixOutputJSON(&buf, result.Damaged, result.DocIssues, result.LinkIssues, result.FolderSuggestions); err != nil {
 		t.Fatal(err)
 	}
 	var issues []FixIssueJSON
@@ -220,5 +220,28 @@ func TestFixSuggestsSiblingSpreadText(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// TestFixedFolderLinkKeepsLineEndings checks a mixed-ending .autodoc keeps
+// each line's own ending when its tags are rewritten (auto-6aon).
+func TestFixedFolderLinkKeepsLineEndings(t *testing.T) {
+	ws := testutil.NewWorkspace(t)
+	ws.InitGitRepo()
+	createDocWithID(t, ws, "docs/cache.md", "deadbeef")
+	ws.WriteSourceFile("pkg/cache/lru.go", "package cache\n")
+	linkFile := ws.WriteSourceFile("pkg/cache/.autodoc", "# comment\r\n[autodoc(deadbeef@00000000, 00000000)]\n# trailing\r\n")
+	ws.GitAddAll()
+
+	if _, err := FixedFolderLink(linkFile, ws.Dir, "docs", nil); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(linkFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if !strings.HasPrefix(got, "# comment\r\n[autodoc(deadbeef@") || !strings.HasSuffix(got, ")]\n# trailing\r\n") || strings.Contains(got, "00000000") {
+		t.Fatalf("line endings or tag wrong: %q", got)
 	}
 }

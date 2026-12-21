@@ -1,5 +1,5 @@
 ---
-hash: "464ab475"
+hash: "e10a19c1"
 id: "e8d3cf9c"
 read_when: "implementing two-way freshness checking between code and documentation"
 summary: "Implementation details for two-way code-doc freshness checks in autodoc."
@@ -243,6 +243,8 @@ No changes to `stale`.
 `Fixed()` already recomputes the doc hash. No changes needed — it already excludes `hash` from computation, and will naturally exclude `id` once `ComputeHash` is updated to skip it.
 
 The only change: `ComputeHash` must be updated to exclude `id` from the sorted field set. This is a one-line change — don't include `id` in the `fields` map.
+
+**Input validation (auto-6aon).** `fixed` accepts Markdown docs and `.autodoc` files only, inside the repository (git top-level). `CheckFixedInput` (`internal/commands/fixed_guard.go`) runs before anything is written. Any other file — source, data, binary, `#!` script — or a path outside the repo is refused with a non-zero exit, nothing on stdout (text and `--json` alike) and the file byte-identical. Inline tags in source files stay hand-edited, so the refusal is the guidance: for each `[autodoc(...)]` tag in the file it prints `<path>:<line>  edit tag to <new tag>` with the current doc and scope hashes, names the nearest `<folder>/.autodoc` if one covers the file, and ends with "then rerun: auto doc fix". Writes keep line endings: new front matter lines follow the file's first line ending, the body is written byte for byte, and tag rewrites split on `\n` only so each line keeps its own ending. `fix` reports non-Markdown files that start with the five-line block (`hash`, empty `summary` and `title`) the old unchecked `fixed` wrote, as `DAMAGED` with the repair.
 
 ---
 

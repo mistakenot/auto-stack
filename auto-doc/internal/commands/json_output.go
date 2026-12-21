@@ -129,8 +129,15 @@ func StaleOutputJSON(w io.Writer, staleFiles []doctree.Entry) error {
 }
 
 // FixOutputJSON writes all fix issues as a JSON array to w.
-func FixOutputJSON(w io.Writer, docIssues []docIssue, linkIssues []linkcheck.LinkIssue, suggestions []FolderLinkSuggestion) error {
-	issues := make([]FixIssueJSON, 0, len(docIssues)+len(linkIssues))
+func FixOutputJSON(w io.Writer, damaged []DamagedFile, docIssues []docIssue, linkIssues []linkcheck.LinkIssue, suggestions []FolderLinkSuggestion) error {
+	issues := make([]FixIssueJSON, 0, len(damaged)+len(docIssues)+len(linkIssues))
+	for _, d := range damaged {
+		issues = append(issues, FixIssueJSON{
+			Type:    "damaged_front_matter",
+			Path:    d.Path,
+			Details: "Non-Markdown file starts with an autodoc front matter block written by an older auto doc fixed; " + damagedAction(d.Path),
+		})
+	}
 	for _, d := range docIssues {
 		if d.MissingFM {
 			issues = append(issues, FixIssueJSON{

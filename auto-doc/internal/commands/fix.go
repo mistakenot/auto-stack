@@ -26,6 +26,9 @@ type FixResult struct {
 	// FolderSuggestions are advisory: folders whose inline tags could collapse
 	// into one .autodoc folder link file. They never fail `fix`.
 	FolderSuggestions []FolderLinkSuggestion
+	// Damaged are non-Markdown files carrying the front matter block an
+	// older `auto doc fixed` wrote into them (auto-6aon).
+	Damaged []DamagedFile
 }
 
 // FixCollect scans for all doc and link issues without producing output.
@@ -72,7 +75,13 @@ func FixCollect(rootDir string, docsDir string, ignores []string) (*FixResult, e
 		return linkIssues[i].Status < linkIssues[j].Status
 	})
 
+	damaged, err := findDamagedFiles(rootDir)
+	if err != nil {
+		return nil, fmt.Errorf("checking for damaged files: %w", err)
+	}
+
 	return &FixResult{
+		Damaged:           damaged,
 		DocIssues:         docIssues,
 		LinkIssues:        linkIssues,
 		MalformedCnt:      len(scanResult.Malformed),
@@ -87,7 +96,7 @@ func Fix(w io.Writer, rootDir string, docsDir string, parallelism int, agentFile
 		return err
 	}
 
-	if len(result.DocIssues) == 0 && len(result.LinkIssues) == 0 {
+	if len(result.DocIssues) == 0 && len(result.LinkIssues) == 0 && len(result.Damaged) == 0 {
 		fmt.Fprintln(w, "All documentation files are up to date. No fixes needed.")
 		if len(result.FolderSuggestions) > 0 {
 			fmt.Fprintln(w)
@@ -97,6 +106,10 @@ func Fix(w io.Writer, rootDir string, docsDir string, parallelism int, agentFile
 	}
 
 	fmt.Fprintf(w, "# Documentation Fix Instructions\n\n")
+
+	if len(result.Damaged) > 0 {
+		writeDamaged(w, result.Damaged)
+	}
 
 	if len(result.DocIssues) > 0 {
 		writeDocFreshness(w, parallelism, result.DocIssues)
@@ -108,7 +121,10 @@ func Fix(w io.Writer, rootDir string, docsDir string, parallelism int, agentFile
 		writeFolderSuggestions(w, result.FolderSuggestions)
 	}
 
-	parts := make([]string, 0, 3)
+	parts := make([]string, 0, 4)
+	if len(result.Damaged) > 0 {
+		parts = append(parts, fmt.Sprintf("%d damaged file(s)", len(result.Damaged)))
+	}
 	if len(result.DocIssues) > 0 {
 		parts = append(parts, fmt.Sprintf("%d doc(s) need attention", len(result.DocIssues)))
 	}
@@ -236,6 +252,21 @@ func writeDocFreshness(w io.Writer, parallelism int, issues []docIssue) {
 	fmt.Fprintln(w, "1. Run `auto doc fix` again to check for remaining issues.")
 	fmt.Fprintln(w, "2. Run `auto doc agents` to update agent memory files.")
 	fmt.Fprintln(w)
+}
+
+func writeDamaged(w io.Writer, damaged []DamagedFile) {
+	fmt.Fprintln(w, "## Damaged Files")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "An older `auto doc fixed` wrote a Markdown front matter block into these non-Markdown files.")
+	fmt.Fprintln(w)
+	for _, d := range damaged {
+		fmt.Fprintf(w, "DAMAGED %s:1-5  → %s\n", d.Path, damagedAction(d.Path))
+	}
+	fmt.Fprintln(w)
+}
+
+func damagedAction(p string) string {
+	return "delete the autodoc front matter block (lines 1-5), or restore: git restore -- " + p
 }
 
 func writeLinkFreshness(w io.Writer, rootDir string, issues []linkcheck.LinkIssue) {
