@@ -12,6 +12,8 @@ auto-cli/auto
 !auto-graph/testdata/
 !auto-etl/internal/parser/testdata/
 !auto-etl/internal/parser/testdata/**
+!auto-etl/cmd/testdata/
+!auto-etl/cmd/testdata/**
 !auto-graph/e2e/testdata/
 !auto-reflect/internal/rules/testdata/
 !auto-reflect/internal/rules/testdata/**
