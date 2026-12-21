@@ -1,5 +1,5 @@
 ---
-hash: "9df9fbdb"
+hash: "84c1fd77"
 id: "8e0b15ba"
 read_when: "parsing Codex session files, deciding what an ETL should read from ~/.codex, integrating Codex hooks, or launching Codex non-interactively"
 summary: "Reference for the OpenAI Codex CLI home directory (~/.codex): every file and directory, the rollout session JSONL format, the SQLite stores, hooks configuration and trust, and the codex exec contract, with parser rules for ingesting Codex Sessions."
@@ -277,7 +277,7 @@ A parser must handle both the legacy and the paginated generation, and fixtures 
 7. Concatenate `input_text` and `output_text` parts. Use `phase` to tell `final_answer` from `commentary`.
 8. Join calls to outputs on `call_id`. Parse `function_call.arguments` as JSON; `custom_tool_call.input` is raw text.
 9. Exit code, in order of preference: `exec_command_end.exit_code`, `item_completed` `CommandExecution`, the output JSON `metadata.exit_code`, the `Process exited with code N` header line.
-10. File paths: `patch_apply_end.changes` keys or `FileChange.changes`, else the patch header regexes over the `apply_patch` input or over patch text inside code-mode scripts.
+10. File paths: `patch_apply_end.changes` keys or `FileChange.changes`, else the patch headers in the `apply_patch` input or in patch text inside code-mode scripts. The shared extractor `auto-shared/applypatch` reads both (`Parse`, `ScriptPatches`); use it rather than a local regex.
 11. Model, effort, approval and sandbox come from the latest `turn_context` for the turn. `model_provider` comes from `session_meta`.
 12. Tokens: prefer `token_usage_record.usage` per response; else the last `token_count.info.total_token_usage`. Skip events whose `info` is null.
 13. Do not ingest `compacted.replacement_history` as Messages: it restates earlier history. Record a compaction marker.
