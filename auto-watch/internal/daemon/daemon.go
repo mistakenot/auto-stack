@@ -560,7 +560,7 @@ func (s *Service) Reap(ctx context.Context) error {
 		}
 	}
 
-	pending, err := s.Store.ListPendingBefore(ctx, now.Add(-5*time.Minute))
+	pending, err := s.Store.ListPendingBefore(ctx, now.Add(-PendingStartTimeout))
 	if err != nil {
 		return err
 	}
@@ -777,96 +777,49 @@ func (s *Service) ReconcileOrphans(ctx context.Context) error {
 		return warn("", "orphan reconcile skipped: no instance id", map[string]any{"error": err.Error()})
 	}
 
-	owners := map[string]struct{}{}
-	if settingsPath, err := config.ProjectsPath(); err == nil {
-		if settings, err := config.LoadGlobalConfig(settingsPath); err == nil {
-			usable, _ := config.UsableGlobalConfig(settings)
-			for _, project := range usable.Projects {
-				owners[project.ID] = struct{}{}
-			}
-		}
-	}
 	runs, err := s.Store.ListRunsFiltered(ctx, nil)
 	if err != nil {
 		return err
 	}
-	type claim struct{ manager, target string }
-	claimed := map[claim]struct{}{}
+	projects := KnownProjects(runs)
+	projectIDs := make([]string, 0, len(projects))
+	for id := range projects {
+		projectIDs = append(projectIDs, id)
+	}
+	owner := func(projectID string) string {
+		tag, _ := s.sessionOwner(projectID)
+		return tag
+	}
+	orphans, failures := FindOrphanSessions(ctx, s.Backends, s.defaultBackend, runs, projectIDs, owner)
 	clean := true
-	for i := range runs {
-		run := &runs[i]
-		owners[run.ProjectID] = struct{}{}
-		switch run.State {
-		case model.RunRunning, model.RunPending:
-			if run.State == model.RunRunning {
-				claimed[claim{run.Backend, run.BackendTarget}] = struct{}{}
-			}
-			// Every active run also claims the session held under its name. For
-			// a pending run that is the only link; for a running run it covers a
-			// manager whose Target for the same run can change after Start (a
-			// herdr pane moved to another tab), which must not look like an orphan.
-			name := runner.ScheduledRunName(run.ID, run.TaskID)
-			backendName := run.Backend
-			if backendName == "" {
-				backendName = s.defaultBackend
-			}
-			b, ok := s.Backends.Get(backendName)
-			if !ok {
-				continue
-			}
-			owner, _ := s.sessionOwner(run.ProjectID)
-			binding, found, err := findOwnSession(ctx, b, name, owner)
-			if err != nil {
-				// Unknown whether this pending run holds a session: stop nothing
-				// this pass rather than risk ending it; the next tick retries.
-				return warn(run.ProjectID, "orphan reconcile could not look up an active run's session", map[string]any{"backend": b.Name(), "run_id": run.ID, "error": err.Error()})
-			}
-			if found {
-				claimed[claim{binding.Manager, binding.Target}] = struct{}{}
-			}
+	for _, failure := range failures {
+		if failure.Op == "find" {
+			// Unknown whether this active run holds a session: stop nothing
+			// this pass rather than risk ending it; the next tick retries.
+			return warn(failure.ProjectID, "orphan reconcile could not look up an active run's session", map[string]any{"backend": failure.Backend, "run_id": failure.RunID, "error": failure.Err.Error()})
+		}
+		clean = false
+		if logErr := warn(failure.ProjectID, "orphan reconcile could not list a backend's sessions", map[string]any{"backend": failure.Backend, "error": failure.Err.Error()}); logErr != nil {
+			return logErr
 		}
 	}
-
-	ownerIDs := make([]string, 0, len(owners))
-	for id := range owners {
-		ownerIDs = append(ownerIDs, id)
-	}
-	sort.Strings(ownerIDs)
-	for _, backendName := range s.Backends.Names() {
-		b, _ := s.Backends.Get(backendName)
-		for _, projectID := range ownerIDs {
-			// Only sessions tagged with this daemon's own instance are listed, so
-			// another daemon's sessions for the same Project, and untagged ones
-			// from an older build, are never seen here, let alone stopped.
-			owner, _ := s.sessionOwner(projectID)
-			held, err := b.List(ctx, owner)
-			if err != nil {
-				clean = false
-				if logErr := warn(projectID, "orphan reconcile could not list a backend's sessions", map[string]any{"backend": backendName, "error": err.Error()}); logErr != nil {
-					return logErr
-				}
-				break
+	for _, orphan := range orphans {
+		binding := orphan.Binding
+		b, _ := s.Backends.Get(orphan.Backend)
+		meta := map[string]any{"backend": binding.Manager, "target": binding.Target}
+		if err := b.Stop(ctx, binding); err != nil {
+			clean = false
+			meta["error"] = err.Error()
+			if logErr := warn(orphan.ProjectID, "orphan session could not be stopped", meta); logErr != nil {
+				return logErr
 			}
-			for _, binding := range held {
-				if _, ok := claimed[claim{binding.Manager, binding.Target}]; ok {
-					continue
-				}
-				meta := map[string]any{"backend": binding.Manager, "target": binding.Target}
-				if err := b.Stop(ctx, binding); err != nil {
-					clean = false
-					meta["error"] = err.Error()
-					if logErr := warn(projectID, "orphan session could not be stopped", meta); logErr != nil {
-						return logErr
-					}
-					continue
-				}
-				if logErr := s.logEvent(ctx, &store.EventInput{
-					Timestamp: now, Level: "warn", EventType: "orphan_session_stopped", ProjectID: projectID,
-					Message: fmt.Sprintf("stopped orphan session %s: no active run points at it", binding.Target), Metadata: meta,
-				}); logErr != nil {
-					return logErr
-				}
-			}
+			continue
+		}
+		if logErr := s.logEvent(ctx, &store.EventInput{
+			Timestamp: now, Level: "warn", EventType: "orphan_session_stopped", ProjectID: orphan.ProjectID,
+			Message: fmt.Sprintf("stopped orphan session %s: no active run points at it", binding.Target), Metadata: meta,
+		}); logErr != nil {
+			return logErr
 		}
 	}
 	s.orphansReconciled = clean
@@ -1130,7 +1083,7 @@ func (s *Service) Clean(ctx context.Context, force bool) error {
 		}
 	}
 
-	terminalRuns, err := s.Store.ListTerminalRunsOlderThan(ctx, now.Add(-24*time.Hour))
+	terminalRuns, err := s.Store.ListTerminalRunsOlderThan(ctx, now.Add(-WorktreeTTL))
 	if err != nil {
 		return err
 	}

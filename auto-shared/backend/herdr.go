@@ -285,6 +285,11 @@ func (h *Herdr) Status(ctx context.Context, binding Binding, runDir string) (Sta
 	return Status{State: StatusLost}, nil
 }
 
+// Probe implements Prober. Status never changes herdr, so it is the probe.
+func (h *Herdr) Probe(ctx context.Context, binding Binding, runDir string) (Status, error) {
+	return h.Status(ctx, binding, runDir)
+}
+
 // Stop closes the run's tab, and nothing else. herdr closes a Space when its
 // last tab closes, so a Space that holds only this run goes with it, while a
 // Space that another run or a person also has a tab in stays. A run that is

@@ -147,6 +147,18 @@ func TestTmuxStatusLostWhenWrapperDiesAndSessionSurvives(t *testing.T) {
 		t.Fatalf("session exists = %v (%v); want it kept by remain-on-exit", exists, err)
 	}
 
+	// Probe reports the same lost state but leaves the session in place.
+	probed, err := tm.Probe(context.Background(), binding, runDir)
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if probed.State != StatusLost {
+		t.Fatalf("probed state = %d, want lost", probed.State)
+	}
+	if exists, err := tm.hasSession(context.Background(), binding.Target); err != nil || !exists {
+		t.Fatalf("session exists = %v (%v) after Probe; want it untouched", exists, err)
+	}
+
 	st, err := tm.Status(context.Background(), binding, runDir)
 	if err != nil {
 		t.Fatalf("Status: %v", err)

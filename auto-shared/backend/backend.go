@@ -148,6 +148,14 @@ type Annotator interface {
 	Annotate(ctx context.Context, binding Binding, state DisplayState, message string) error
 }
 
+// Prober is an optional capability: Probe reports the same liveness as Status
+// but never changes the manager (Status may clean up a leftover session it
+// finds dead). Read-only callers such as `auto watch doctor --invariants` use
+// it; it is discovered by type assertion.
+type Prober interface {
+	Probe(ctx context.Context, binding Binding, runDir string) (Status, error)
+}
+
 // TextSender is an optional capability for adapters over interactive panes:
 // sending a line of text to a live run. It is discovered by type assertion;
 // only managers that can accept input (ntm, herdr) implement it. It is
