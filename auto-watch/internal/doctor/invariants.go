@@ -606,7 +606,9 @@ func checkExpiredWorktrees(ctx context.Context, db *store.Store, runs []model.Ru
 		// No keep Event is not proof: event retention can prune it before the
 		// next tick logs it again. Ask git the question the daemon asks; a
 		// worktree git cannot read is kept by the daemon too, so it is unknown.
-		dirty, err := gitx.IsDirty(wt)
+		gitCtx, cancel := context.WithTimeout(ctx, invariantBackendCallTime)
+		dirty, err := gitx.IsDirty(gitCtx, wt)
+		cancel()
 		if err != nil {
 			unknown = append(unknown, fmt.Sprintf("run %d: cannot tell whether worktree %s has uncommitted work: %v", run.ID, wt, err))
 			continue
