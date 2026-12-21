@@ -221,7 +221,7 @@ auto watch run list --reason cancelled
 - ` + "`" + `claude` + "`" + ` CLI on PATH (for claude tasks)
 - Git 2.20+ (worktree support)
 
-Run ` + "`auto watch doctor`" + ` to check all prerequisites.
+Run ` + "`auto watch doctor`" + ` to check all prerequisites, and ` + "`auto watch doctor --invariants`" + ` to check the store against live sessions, worktrees and run dirs (JSON, non-zero exit on any violation; attach it as evidence after changing the daemon).
 `
 
 func newQuickstartCmd() *cobra.Command {

@@ -174,6 +174,18 @@ A TaskDef's failure streak is stored per (Project, TaskDef) in the `task_failure
 - `backoff.task_defs` — TaskDefs inside a failure-backoff window right now (read from `task_failure_state`). `quarantined` — `total` and `task_defs`, each with `project_id`, `task_id`, `task_failures`, `quarantined_at` and the `remediation` command. Both are `null` on a store from before schema v5 (doctor never migrates).
 - `projects` — `registered`, `usable`, `skipped`.
 
+**Invariants.** `auto watch doctor --invariants` replaces the quick checks with a read-only comparison of the store against the real world, as evidence an agent can attach: JSON on stdout always (`{status, checked_at, checks, violations}`), exit 1 on any violation. Each check is `ok` | `violated` | `unknown`; a Backend call that errors (a flaky tmux or herdr) or a locked store is `unknown`, reported but never a violation. Each violation is the shared validate() shape (`code`, `path`, `field`, `message`, `value`) plus `run_id`, `project_id`, `task_id` and `remediation`. It never stops, removes or fixes anything (`internal/doctor/invariants.go`).
+
+- `running_runs_live` — `running_run_session_lost`: the Backend reports the session gone with no exit recorded, past the 2m lost grace plus a tick. `running_run_past_deadline`: still running a tick after its deadline. A recorded exit not yet reaped is ok.
+- `pending_runs_fresh` — `pending_run_stale`: pending longer than `daemon.PendingStartTimeout` (5m, the point at which Reap ends it) plus a tick.
+- `single_active_run` — `duplicate_active_run`: two active runs for one (Project, TaskDef, resource key).
+- `orphan_sessions` — `orphan_session`: a session carrying this store's owner tag that no active run claims. It is the startup reconcile's own lookup (`daemon.FindOrphanSessions`), read-only, run twice so a run starting mid-check is not reported.
+- `orphan_worktrees` — `orphan_worktree`: a directory under a known Project's `.auto/watch/worktrees/` that no run row names.
+- `orphan_run_dirs` — `orphan_run_dir`: a numeric `~/.auto/watch/runs/<id>` with no row (the daemon only sweeps these after 24h).
+- `expired_worktrees` — `expired_worktree`: a run that ended longer than `daemon.WorktreeTTL` (24h) plus a tick ago still has its worktree on disk, unless the daemon kept it on purpose (`worktree_kept_dirty`).
+
+Locks are out of scope: interactive Workers hold them with no run row. The timing constants (`TickInterval`, `PendingStartTimeout`, `WorktreeTTL`, `LostGrace`) live in `internal/daemon/orphans.go` and are shared with Reap, Clean and `auto watch health`.
+
 `auto watch health` stays the runtime-warning command. New doctor checks go in `internal/doctor` (`diagnose.go` start blockers, `liveness.go`, `stats.go`); when a new fail-fast is added to `newStartCmd`, add its check there too.
 
 ## Debugging a failed run
