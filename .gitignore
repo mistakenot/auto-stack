@@ -44,6 +44,8 @@ credentials.json
 __pycache__/
 .venv/
 .pytest_cache/
+# Per-test evidence the harness scenarios save (run lists, event dumps, ...)
+harness/.evidence/
 
 # Agent/daemon run output
 jobs/
