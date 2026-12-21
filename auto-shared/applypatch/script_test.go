@@ -149,6 +149,25 @@ func TestScriptPatches(t *testing.T) {
 			want:   [][]Change{{{Kind: Add, Path: "cut.md"}}},
 		},
 		{
+			// PR #174 review: a commented-out assignment is not the value.
+			name: "assignment in a comment is ignored",
+			script: "const p = '*** Begin Patch\\n*** Delete File: real.txt\\n*** End Patch';\n" +
+				"// p = '';\n/* p = 'x'; */\nawait tools.apply_patch(p);",
+			want: [][]Change{{{Kind: Delete, Path: "real.txt"}}},
+		},
+		{
+			// PR #174 review: a substitution is code, so a call inside one runs.
+			name:   "call inside a template substitution",
+			script: "text(`result: ${await tools.apply_patch('*** Begin Patch\\n*** Delete File: real.txt\\n*** End Patch')}`);",
+			want:   [][]Change{{{Kind: Delete, Path: "real.txt"}}},
+		},
+		{
+			name: "calls in nested substitutions keep script offsets",
+			script: "text(`a ${`b ${await tools.apply_patch(\"*** Begin Patch\\n*** Add File: deep.md\\n+x\\n*** End Patch\")}`} " +
+				"tools.apply_patch(\"*** Add File: text-not-code.md\")`);",
+			want: [][]Change{{{Kind: Add, Path: "deep.md"}}},
+		},
+		{
 			name:   "no calls",
 			script: "text('hello');",
 			want:   nil,
@@ -170,6 +189,15 @@ func TestScriptPatches(t *testing.T) {
 				t.Errorf("ScriptPatches() texts = %q, want %q", texts, tc.text)
 			}
 		})
+	}
+}
+
+func TestScriptCallsInSubstitutionOffset(t *testing.T) {
+	script := "text(`x ${await tools.exec_command({cmd: \"ls\"})}`);"
+	calls := ScriptCalls(script)
+	want := len("text(`x ${await ")
+	if len(calls) != 1 || calls[0].Offset != want || calls[0].Raw != `{cmd: "ls"}` {
+		t.Fatalf("ScriptCalls() = %+v, want one exec_command at %d", calls, want)
 	}
 }
 

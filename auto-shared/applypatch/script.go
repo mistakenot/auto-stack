@@ -50,7 +50,7 @@ func ScriptCalls(script string) []ScriptCall {
 // variable assigned one of those earlier in the script. A template
 // substitution such as ${name} is kept verbatim in Text.
 func ScriptPatches(script string) []ScriptPatch {
-	calls, lits := scan(script)
+	calls, skip := scan(script)
 	var out []ScriptPatch
 	for _, c := range calls {
 		if c.Tool != "apply_patch" {
@@ -58,22 +58,29 @@ func ScriptPatches(script string) []ScriptPatch {
 		}
 		text, ok := literalText(c.Raw)
 		if !ok {
-			text = resolveIdent(script, c, lits)
+			text = resolveIdent(script, c, skip)
 		}
 		out = append(out, ScriptPatch{Offset: c.Offset, Text: text, Changes: Parse(text)})
 	}
 	return out
 }
 
-// span is the byte range [start, end) of a string literal in the script.
+// span is the byte range [start, end) of a string literal or comment in the
+// script: text that is not code.
 type span struct{ start, end int }
 
 // scan walks the script once, returning its tool calls and the spans of its
-// string literals.
+// string literals and comments.
 func scan(s string) ([]ScriptCall, []span) {
+	return scanAt(s, 0)
+}
+
+// scanAt scans s, which starts at byte base of the whole script, and reports
+// offsets relative to the whole script.
+func scanAt(s string, base int) ([]ScriptCall, []span) {
 	var (
 		calls []ScriptCall
-		lits  []span
+		skip  []span
 	)
 	i := 0
 	for i < len(s) {
@@ -81,10 +88,21 @@ func scan(s string) ([]ScriptCall, []span) {
 		switch {
 		case c == '"' || c == '\'' || c == '`':
 			_, end := readLiteral(s, i)
-			lits = append(lits, span{i, end})
+			skip = append(skip, span{base + i, base + end})
+			if c == '`' {
+				// A template's ${...} substitutions are code: a tool call
+				// inside one runs.
+				for _, sub := range templateSubs(s, i, end) {
+					subCalls, subSkip := scanAt(s[sub.start:sub.end], base+sub.start)
+					calls = append(calls, subCalls...)
+					skip = append(skip, subSkip...)
+				}
+			}
 			i = end
 		case c == '/' && i+1 < len(s) && (s[i+1] == '/' || s[i+1] == '*'):
-			i = skipComment(s, i)
+			end := skipComment(s, i)
+			skip = append(skip, span{base + i, base + end})
+			i = end
 		case isIdentStart(c):
 			start := i
 			i = readIdent(s, i)
@@ -92,6 +110,7 @@ func scan(s string) ([]ScriptCall, []span) {
 				continue
 			}
 			if call, next, ok := readToolCall(s, start, i); ok {
+				call.Offset += base
 				calls = append(calls, call)
 				// Continue inside the arguments, so nested calls and the
 				// argument's literal spans are seen too.
@@ -101,7 +120,27 @@ func scan(s string) ([]ScriptCall, []span) {
 			i++
 		}
 	}
-	return calls, lits
+	return calls, skip
+}
+
+// templateSubs returns the ranges of the ${...} substitution expressions in
+// the template literal s[start:end], braces excluded.
+func templateSubs(s string, start, end int) []span {
+	var out []span
+	j := start + 1
+	for j < end {
+		switch {
+		case s[j] == '\\':
+			j += 2
+		case s[j] == '$' && j+1 < end && s[j+1] == '{':
+			e := min(matchClose(s, j+1), end)
+			out = append(out, span{j + 2, e})
+			j = e + 1
+		default:
+			j++
+		}
+	}
+	return out
 }
 
 // readToolCall reads the rest of tools.<name>( starting just after "tools"
@@ -228,7 +267,7 @@ var identRe = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 // its last assignment before the call, and decodes the literals assigned.
 // It returns "" when the argument is not a variable or the value cannot be
 // followed.
-func resolveIdent(s string, c ScriptCall, lits []span) string {
+func resolveIdent(s string, c ScriptCall, skip []span) string {
 	name := strings.TrimSpace(c.Raw)
 	if !identRe.MatchString(name) {
 		return ""
@@ -240,7 +279,7 @@ func resolveIdent(s string, c ScriptCall, lits []span) string {
 		if eq < len(s) && (s[eq] == '=' || s[eq] == '>') {
 			continue // == or =>
 		}
-		if inSpan(m[0]+1, lits) {
+		if inSpan(m[0]+1, skip) {
 			continue
 		}
 		best = eq
@@ -252,8 +291,8 @@ func resolveIdent(s string, c ScriptCall, lits []span) string {
 	return text
 }
 
-func inSpan(i int, lits []span) bool {
-	for _, l := range lits {
+func inSpan(i int, skip []span) bool {
+	for _, l := range skip {
 		if i >= l.start && i < l.end {
 			return true
 		}
