@@ -32,9 +32,9 @@ func WriteGitHub(outputDir string, result *model.GitHubSyncResult) error {
 		dir := filepath.Join(outputDir, "pull_requests", fmt.Sprintf("year=%d", key.Year), fmt.Sprintf("month=%02d", key.Month))
 		path := filepath.Join(dir, "pull_requests.parquet")
 
-		existing, err := readExistingParquet[model.PullRequest](path)
+		existing, err := readPartitionForMerge[model.PullRequest](path, "github")
 		if err != nil {
-			log.Printf("warning: could not read existing %s: %v (overwriting)", path, err)
+			return err
 		}
 
 		merged := mergePRs(existing, prs)
@@ -50,9 +50,9 @@ func WriteGitHub(outputDir string, result *model.GitHubSyncResult) error {
 		dir := filepath.Join(outputDir, "pull_request_comments", fmt.Sprintf("year=%d", key.Year), fmt.Sprintf("month=%02d", key.Month))
 		path := filepath.Join(dir, "pull_request_comments.parquet")
 
-		existing, err := readExistingParquet[model.PRComment](path)
+		existing, err := readPartitionForMerge[model.PRComment](path, "github")
 		if err != nil {
-			log.Printf("warning: could not read existing %s: %v (overwriting)", path, err)
+			return err
 		}
 
 		// For retried PRs, delete all old comments for that PR then insert new ones

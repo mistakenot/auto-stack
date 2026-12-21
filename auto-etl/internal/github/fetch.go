@@ -20,6 +20,12 @@ const perPage = 100
 type FetchConfig struct {
 	HostID        string
 	SyncStatePath string
+
+	// Write, when set, persists the fetched rows. FetchAll calls it before it
+	// saves the sync state and returns its error without saving, so a failed
+	// write never advances the cursor past PRs whose rows were not stored —
+	// those PRs would otherwise never be fetched again.
+	Write func(*model.GitHubSyncResult) error
 }
 
 // SyncWarning captures a non-fatal issue during sync.
@@ -76,6 +82,12 @@ func FetchAll(ctx context.Context, client Client, repos []RepoRef, cfg FetchConf
 		summary.PRsSynced += len(prs)
 		if len(prs) > 0 {
 			fmt.Fprintf(os.Stderr, "  %s: pulled %d new PRs\n", repo.OwnerRepo(), len(prs))
+		}
+	}
+
+	if cfg.Write != nil {
+		if err := cfg.Write(result); err != nil {
+			return nil, nil, err
 		}
 	}
 

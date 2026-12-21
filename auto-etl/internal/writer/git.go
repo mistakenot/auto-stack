@@ -26,9 +26,9 @@ func WriteGit(outputDir string, result *model.GitETLResult) error {
 	if len(result.Repositories) > 0 {
 		path := filepath.Join(outputDir, "git_repositories", "git_repositories.parquet")
 
-		existing, err := readExistingParquet[model.GitRepository](path)
+		existing, err := readPartitionForMerge[model.GitRepository](path, "git")
 		if err != nil {
-			log.Printf("warning: could not read existing %s: %v (overwriting)", path, err)
+			return err
 		}
 
 		merged := mergeGitRepos(existing, result.Repositories)
@@ -42,9 +42,9 @@ func WriteGit(outputDir string, result *model.GitETLResult) error {
 	if len(result.Refs) > 0 {
 		path := filepath.Join(outputDir, "git_refs", "git_refs.parquet")
 
-		existing, err := readExistingParquet[model.GitRef](path)
+		existing, err := readPartitionForMerge[model.GitRef](path, "git")
 		if err != nil {
-			log.Printf("warning: could not read existing %s: %v (overwriting)", path, err)
+			return err
 		}
 
 		merged := mergeByID(existing, result.Refs, func(r *model.GitRef) string { return r.ID })
@@ -61,9 +61,9 @@ func WriteGit(outputDir string, result *model.GitETLResult) error {
 			dir := filepath.Join(outputDir, "commits", fmt.Sprintf("year=%d", key.Year), fmt.Sprintf("month=%02d", key.Month))
 			path := filepath.Join(dir, "commits.parquet")
 
-			existing, err := readExistingParquet[model.Commit](path)
+			existing, err := readPartitionForMerge[model.Commit](path, "git")
 			if err != nil {
-				log.Printf("warning: could not read existing %s: %v (overwriting)", path, err)
+				return err
 			}
 
 			merged := mergeByID(existing, commits, func(c *model.Commit) string { return c.ID })
@@ -81,9 +81,9 @@ func WriteGit(outputDir string, result *model.GitETLResult) error {
 			dir := filepath.Join(outputDir, "commit_files", fmt.Sprintf("year=%d", key.Year), fmt.Sprintf("month=%02d", key.Month))
 			path := filepath.Join(dir, "commit_files.parquet")
 
-			existing, err := readExistingParquet[model.CommitFile](path)
+			existing, err := readPartitionForMerge[model.CommitFile](path, "git")
 			if err != nil {
-				log.Printf("warning: could not read existing %s: %v (overwriting)", path, err)
+				return err
 			}
 
 			merged := mergeByID(existing, files, func(f *model.CommitFile) string { return f.ID })
@@ -101,9 +101,9 @@ func WriteGit(outputDir string, result *model.GitETLResult) error {
 			dir := filepath.Join(outputDir, "commit_hunks", fmt.Sprintf("year=%d", key.Year), fmt.Sprintf("month=%02d", key.Month))
 			path := filepath.Join(dir, "commit_hunks.parquet")
 
-			existing, err := readExistingParquet[model.CommitHunk](path)
+			existing, err := readPartitionForMerge[model.CommitHunk](path, "git")
 			if err != nil {
-				log.Printf("warning: could not read existing %s: %v (overwriting)", path, err)
+				return err
 			}
 
 			merged := mergeByID(existing, hunks, func(h *model.CommitHunk) string { return h.ID })

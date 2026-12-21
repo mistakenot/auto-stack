@@ -20,9 +20,9 @@ func WriteHooks(outputDir string, rows []model.HookEventRow) error {
 		dir := filepath.Join(outputDir, "hooks", fmt.Sprintf("year=%d", key.Year), fmt.Sprintf("month=%02d", key.Month))
 		path := filepath.Join(dir, "hooks.parquet")
 
-		existing, err := readExistingParquet[model.HookEventRow](path)
+		existing, err := readPartitionForMerge[model.HookEventRow](path, "hooks")
 		if err != nil {
-			log.Printf("warning: could not read existing %s: %v (overwriting)", path, err)
+			return err
 		}
 
 		merged := mergeByID(existing, hookRows, func(r *model.HookEventRow) string { return r.ID })
