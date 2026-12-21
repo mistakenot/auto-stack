@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -331,5 +332,51 @@ func TestParseSession_VersionPermissionModeAttributionSkill(t *testing.T) {
 	}
 	if line.AttributionSkill != "review-task" {
 		t.Errorf("AttributionSkill = %q, want review-task", line.AttributionSkill)
+	}
+}
+
+// auto-dkq.1: a line over the old 1 MB scanner cap used to make ParseSession
+// fail, and the file was then skipped whole. Every line must now parse.
+func TestParseSession_LineOverOneMegabyte(t *testing.T) {
+	big := strings.Repeat("x", 2*1024*1024)
+	path := writeJSONL(t,
+		`{"type":"user","sessionId":"s1","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"hi"}}`,
+		`{"type":"assistant","sessionId":"s1","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":"`+big+`"}}`,
+		`{"type":"user","sessionId":"s1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"user","content":"after"}}`,
+	)
+	s, err := ParseSession(path)
+	if err != nil {
+		t.Fatalf("ParseSession: %v", err)
+	}
+	if len(s.Lines) != 3 {
+		t.Fatalf("parsed %d lines, want 3", len(s.Lines))
+	}
+	text, _ := ParseContentBlocks(s.Lines[1].Message.Content)
+	if len(text) != len(big) {
+		t.Fatalf("long line content has %d bytes, want %d", len(text), len(big))
+	}
+	if s.Lines[2].SourceLineIndex != 2 || s.SkippedLines != 0 {
+		t.Fatalf("SourceLineIndex = %d, SkippedLines = %d", s.Lines[2].SourceLineIndex, s.SkippedLines)
+	}
+}
+
+// A malformed line is skipped and counted; the file and the lines around it
+// survive, and line indexes keep their file positions.
+func TestParseSession_CountsMalformedLines(t *testing.T) {
+	path := writeJSONL(t,
+		`{"type":"user","sessionId":"s1","message":{"role":"user","content":"a"}}`,
+		`{"type":"assistant","sessionId":"s1","mess`,
+		``,
+		`{"type":"user","sessionId":"s1","message":{"role":"user","content":"b"}}`,
+	)
+	s, err := ParseSession(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Lines) != 2 || s.SkippedLines != 1 {
+		t.Fatalf("lines = %d, skipped = %d; want 2 and 1", len(s.Lines), s.SkippedLines)
+	}
+	if s.Lines[1].SourceLineIndex != 3 {
+		t.Fatalf("SourceLineIndex = %d, want 3", s.Lines[1].SourceLineIndex)
 	}
 }

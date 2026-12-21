@@ -268,6 +268,7 @@ func runSessionETL(hostID string, remotes map[string]string, sources []parser.So
 	}
 	parseBar.Done()
 	fmt.Printf("parsed %d sessions\n", len(sessions))
+	reportSkipped(sources, scanStats)
 	if debug {
 		for _, src := range sources {
 			st := scanStats[src.Agent]
@@ -320,6 +321,26 @@ func runSessionETL(hostID string, remotes map[string]string, sources []parser.So
 	}
 
 	return nil
+}
+
+// reportSkipped prints every file the parser skipped and every file that lost
+// malformed lines, on stderr, so no Session data is dropped without a trace.
+func reportSkipped(sources []parser.Source, stats parser.ScanStats) {
+	for _, src := range sources {
+		st := stats[src.Agent]
+		if st == nil {
+			continue
+		}
+		for _, f := range st.SkippedFiles {
+			fmt.Fprintf(os.Stderr, "warning: skipped %s Session file %s: %s\n", src.Agent, f.Path, f.Reason)
+		}
+		if n := st.TotalSkippedLines(); n > 0 {
+			fmt.Fprintf(os.Stderr, "warning: skipped %d malformed lines in %d %s Session files:\n", n, len(st.SkippedLines), src.Agent)
+			for _, l := range st.SkippedLines {
+				fmt.Fprintf(os.Stderr, "  %s: %d lines\n", l.Path, l.Lines)
+			}
+		}
+	}
 }
 
 func runGitHubSync(ctx context.Context, hostID string, remotes map[string]string, explicitOnly bool) error {
