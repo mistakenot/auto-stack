@@ -1,5 +1,5 @@
 ---
-hash: "876bca41"
+hash: "02e03453"
 id: "75ae66eb"
 read_when: "implementing auto-skill's remote install/customize/update/export pipeline, the skills.yaml/lock.json formats, the git cache, deterministic skill hashing, or the migrate-from-vercel command"
 summary: "End-to-end design for turning auto-skill into a native tool for installing, customizing, updating, and exporting agent skills from remote repos: a global git cache, deterministic templating with literal/file-ref replacements, section-level doc extraction, a composite skill_version hash, version pinning policy, the skills.yaml + lock.json schemas, the full CLI surface, and a migrate-from-vercel path."
@@ -575,7 +575,7 @@ AUTHOR: Literals are now restricted to strings — non-string scalars must be qu
       "source": "github.com/acme/agent-skills",     // <host>/<repo-path> — mirrors cache path
       "url": "https://github.com/acme/agent-skills", // sanitized canonical URL (no credentials)
       "version_spec": "latest",                     // intent, copied from skills.yaml
-      "ref": "main",                                // what was requested/resolved against
+      "ref": "e5c075e3a8…",                         // commit at the last resolve; always == commit
       "commit": "e5c075e3a8…",                      // RESOLVED sha → reproducibility
       "subpath": "skills/deploy",
       "private": false,
@@ -618,8 +618,16 @@ AUTHOR: Literals are now restricted to strings — non-string scalars must be qu
   member. A member cannot be updated or removed on its own; a lock validator
   (`unknown_plugin_ref`) rejects a member whose plugin entry is missing.
 
-- `commit` (resolved) + `ref`/`version_spec` (intent) make renders replayable and
-  tell `update` what may move.
+- `commit` (resolved) + `version_spec` (intent) make renders replayable and tell
+  `update` what may move. Resolution reads only `version_spec` (`latest` → `HEAD`,
+  `branch:<b>`, `tag:<t>`, a pinned sha) and materialization reads only `commit`.
+- `ref` records the commit the entry was last resolved to, so for every
+  `resolved` entry `ref == commit` whatever the spec; it is provenance that
+  `describe` / `source describe` display, never an input to resolve, fetch or
+  `skill_version`. A migrated entry starts `unresolved` with empty `ref`/`commit`
+  and gets all three on its first resolve. `doctor` reports a resolved entry
+  whose `ref`/`state` lag its `commit` (`lock_identity_stale`, written by binaries
+  before this was enforced); `auto skill update <name>` rewrites it.
 - **Intent reconciliation:** when `skills.yaml`'s `version` differs from the lock's
   `version_spec`, the lock is *stale-by-intent*. With `auto_update: true`, the next
   `sync` re-resolves the new spec and rewrites the lock entry; with `auto_update:

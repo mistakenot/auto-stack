@@ -573,7 +573,12 @@ func buildUpdatedLock(env skill.Env, plan *Plan) (*skill.Lock, error) {
 		if !ok {
 			continue
 		}
+		// Ref and State move with the commit, exactly as add and the plugin
+		// float write them; leaving them behind pinned the pre-float sha in ref
+		// and kept migrated entries "unresolved" after they had resolved.
 		entry.Commit = sp.TargetCommit
+		entry.Ref = sp.TargetCommit
+		entry.State = "resolved"
 		entry.VersionSpec = sp.VersionSpec
 		lock.Skills[sp.Name] = entry
 	}
