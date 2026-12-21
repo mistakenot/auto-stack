@@ -2,11 +2,18 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/format"
 )
 
 // The golden output was produced by the Claude-only pipeline BEFORE the agent
@@ -61,8 +68,10 @@ func TestClaudeOnlyOutputIsByteIdentical(t *testing.T) {
 		switch {
 		case !ok:
 			t.Errorf("%s: missing from output", rel)
-		case !bytes.Equal(g, w):
-			t.Errorf("%s: output differs from golden (%d bytes, want %d)", rel, len(g), len(w))
+		default:
+			if diff := diffParquet(g, w); diff != "" {
+				t.Errorf("%s: output differs from golden: %s", rel, diff)
+			}
 		}
 	}
 	for rel := range got {
@@ -70,6 +79,55 @@ func TestClaudeOnlyOutputIsByteIdentical(t *testing.T) {
 			t.Errorf("%s: unexpected output file", rel)
 		}
 	}
+}
+
+// diffParquet compares two parquet files and describes the first difference,
+// or returns "" when they match.
+//
+// Everything before the footer — every data page, dictionary, column index and
+// offset index — must be byte-identical. The footer (the thrift FileMetaData) is
+// decoded and compared field by field with one exception: created_by. parquet-go
+// fills that from debug.ReadBuildInfo(), so it reads
+// "github.com/parquet-go/parquet-go version 0.30.1(build )" where the module is
+// in the build info's deps and the bare module path where it is not (CI), a
+// 23-byte difference that says nothing about the Sessions written.
+func diffParquet(got, want []byte) string {
+	gBody, gMeta, err := splitParquet(got)
+	if err != nil {
+		return "output: " + err.Error()
+	}
+	wBody, wMeta, err := splitParquet(want)
+	if err != nil {
+		return "golden: " + err.Error()
+	}
+	if !bytes.Equal(gBody, wBody) {
+		return fmt.Sprintf("data before the footer differs (%d bytes, want %d)", len(gBody), len(wBody))
+	}
+	gMeta.CreatedBy, wMeta.CreatedBy = "", ""
+	if !reflect.DeepEqual(gMeta, wMeta) {
+		return fmt.Sprintf("footer metadata differs (other than created_by):\n got  %+v\n want %+v", gMeta, wMeta)
+	}
+	return ""
+}
+
+// splitParquet returns a parquet file's bytes before the footer and its decoded
+// footer metadata.
+func splitParquet(data []byte) ([]byte, format.FileMetaData, error) {
+	var md format.FileMetaData
+	// Layout: ... | footer (thrift) | 4-byte LE footer length | "PAR1"
+	if len(data) < 12 || string(data[len(data)-4:]) != "PAR1" {
+		return nil, md, errors.New("not a parquet file")
+	}
+	footerLen := int(binary.LittleEndian.Uint32(data[len(data)-8:]))
+	start := len(data) - 8 - footerLen
+	if start < 4 {
+		return nil, md, fmt.Errorf("footer length %d out of range", footerLen)
+	}
+	f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, md, err
+	}
+	return data[:start], *f.Metadata(), nil
 }
 
 // copyClaudeFixtures copies the Claude parser fixtures (everything but the
