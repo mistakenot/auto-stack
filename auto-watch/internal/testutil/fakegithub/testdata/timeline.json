@@ -1,0 +1,243 @@
+[
+  {
+    "sha": "f0417d0c5a27c4eb9bf267e6930a51b72eec92f6",
+    "node_id": "C_kwDOR7KRvtoAKGYwNDE3ZDBjNWEyN2M0ZWI5YmYyNjdlNjkzMGE1MWI3MmVlYzkyZjY",
+    "url": "https://api.github.com/repos/mistakenot/auto-stack/git/commits/f0417d0c5a27c4eb9bf267e6930a51b72eec92f6",
+    "html_url": "https://github.com/mistakenot/auto-stack/commit/f0417d0c5a27c4eb9bf267e6930a51b72eec92f6",
+    "author": {
+      "name": "Charlie",
+      "email": "author@users.noreply.example",
+      "date": "2026-12-18T16:38:08Z"
+    },
+    "committer": {
+      "name": "Charlie",
+      "email": "author@users.noreply.example",
+      "date": "2026-12-18T16:38:08Z"
+    },
+    "tree": {
+      "sha": "094c10aee0a2856d3cadcded3fd999ac7ba764bc",
+      "url": "https://api.github.com/repos/mistakenot/auto-stack/git/trees/094c10aee0a2856d3cadcded3fd999ac7ba764bc"
+    },
+    "message": "(scrubbed)",
+    "parents": [
+      {
+        "sha": "c76f48b26450bba831bb98aba258a20e792fb450",
+        "url": "https://api.github.com/repos/mistakenot/auto-stack/git/commits/c76f48b26450bba831bb98aba258a20e792fb450",
+        "html_url": "https://github.com/mistakenot/auto-stack/commit/c76f48b26450bba831bb98aba258a20e792fb450"
+      }
+    ],
+    "verification": {
+      "verified": false,
+      "reason": "unsigned",
+      "signature": null,
+      "payload": null,
+      "verified_at": null
+    },
+    "event": "committed"
+  },
+  {
+    "url": "https://api.github.com/repos/mistakenot/auto-stack/issues/comments/7846850261",
+    "html_url": "https://github.com/mistakenot/auto-stack/pull/168#issuecomment-7846850261",
+    "issue_url": "https://api.github.com/repos/mistakenot/auto-stack/issues/168",
+    "id": 7846850261,
+    "node_id": "IC_kwDOR7KRvs8AAAAB07Vu1Q",
+    "user": {
+      "login": "chatgpt-codex-connector[bot]",
+      "id": 199175422,
+      "node_id": "BOT_kgDOC98s_g",
+      "avatar_url": "https://avatars.githubusercontent.com/in/1144995?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D",
+      "html_url": "https://github.com/apps/chatgpt-codex-connector",
+      "followers_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/followers",
+      "following_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/following{/other_user}",
+      "gists_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/subscriptions",
+      "organizations_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/orgs",
+      "repos_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/repos",
+      "events_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/received_events",
+      "type": "Bot",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "created_at": "2026-12-18T16:38:59Z",
+    "updated_at": "2026-12-18T16:41:00Z",
+    "body": "(scrubbed)",
+    "author_association": "NONE",
+    "reactions": {
+      "url": "https://api.github.com/repos/mistakenot/auto-stack/issues/comments/7846850261/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "performed_via_github_app": null,
+    "minimized": null,
+    "event": "commented",
+    "actor": {
+      "login": "chatgpt-codex-connector[bot]",
+      "id": 199175422,
+      "node_id": "BOT_kgDOC98s_g",
+      "avatar_url": "https://avatars.githubusercontent.com/in/1144995?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D",
+      "html_url": "https://github.com/apps/chatgpt-codex-connector",
+      "followers_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/followers",
+      "following_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/following{/other_user}",
+      "gists_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/subscriptions",
+      "organizations_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/orgs",
+      "repos_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/repos",
+      "events_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/received_events",
+      "type": "Bot",
+      "user_view_type": "public",
+      "site_admin": false
+    }
+  },
+  {
+    "id": 6414258368,
+    "node_id": "PRR_kwDOR7KRvs8AAAABflHQwA",
+    "user": {
+      "login": "chatgpt-codex-connector[bot]",
+      "id": 199175422,
+      "node_id": "BOT_kgDOC98s_g",
+      "avatar_url": "https://avatars.githubusercontent.com/in/1144995?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D",
+      "html_url": "https://github.com/apps/chatgpt-codex-connector",
+      "followers_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/followers",
+      "following_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/following{/other_user}",
+      "gists_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/subscriptions",
+      "organizations_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/orgs",
+      "repos_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/repos",
+      "events_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D/received_events",
+      "type": "Bot",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "(scrubbed)",
+    "commit_id": "f0417d0c5a27c4eb9bf267e6930a51b72eec92f6",
+    "state": "commented",
+    "html_url": "https://github.com/mistakenot/auto-stack/pull/168#pullrequestreview-6414258368",
+    "pull_request_url": "https://api.github.com/repos/mistakenot/auto-stack/pulls/168",
+    "_links": {
+      "html": {
+        "href": "https://github.com/mistakenot/auto-stack/pull/168#pullrequestreview-6414258368"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/mistakenot/auto-stack/pulls/168"
+      }
+    },
+    "submitted_at": "2026-12-18T16:40:55Z",
+    "updated_at": "2026-12-18T16:40:55Z",
+    "author_association": "NONE",
+    "event": "reviewed"
+  },
+  {
+    "id": 39884790405,
+    "node_id": "ME_lADOR7KRvs8AAAABp5aG8M8AAAAJSVGahQ",
+    "url": "https://api.github.com/repos/mistakenot/auto-stack/issues/events/39884790405",
+    "actor": {
+      "login": "mistakenot",
+      "id": 7852099,
+      "node_id": "MDQ6VXNlcjc4NTIwOTk=",
+      "avatar_url": "https://avatars.githubusercontent.com/u/7852099?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/mistakenot",
+      "html_url": "https://github.com/mistakenot",
+      "followers_url": "https://api.github.com/users/mistakenot/followers",
+      "following_url": "https://api.github.com/users/mistakenot/following{/other_user}",
+      "gists_url": "https://api.github.com/users/mistakenot/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/mistakenot/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/mistakenot/subscriptions",
+      "organizations_url": "https://api.github.com/users/mistakenot/orgs",
+      "repos_url": "https://api.github.com/users/mistakenot/repos",
+      "events_url": "https://api.github.com/users/mistakenot/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/mistakenot/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "event": "merged",
+    "commit_id": "90d4f6af578d6e21bfaf55bfcdf556b8d06140d9",
+    "commit_url": "https://api.github.com/repos/mistakenot/auto-stack/commits/90d4f6af578d6e21bfaf55bfcdf556b8d06140d9",
+    "created_at": "2026-12-18T18:41:07Z",
+    "performed_via_github_app": null
+  },
+  {
+    "id": 39884790650,
+    "node_id": "CE_lADOR7KRvs8AAAABp5aG8M8AAAAJSVGbeg",
+    "url": "https://api.github.com/repos/mistakenot/auto-stack/issues/events/39884790650",
+    "actor": {
+      "login": "mistakenot",
+      "id": 7852099,
+      "node_id": "MDQ6VXNlcjc4NTIwOTk=",
+      "avatar_url": "https://avatars.githubusercontent.com/u/7852099?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/mistakenot",
+      "html_url": "https://github.com/mistakenot",
+      "followers_url": "https://api.github.com/users/mistakenot/followers",
+      "following_url": "https://api.github.com/users/mistakenot/following{/other_user}",
+      "gists_url": "https://api.github.com/users/mistakenot/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/mistakenot/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/mistakenot/subscriptions",
+      "organizations_url": "https://api.github.com/users/mistakenot/orgs",
+      "repos_url": "https://api.github.com/users/mistakenot/repos",
+      "events_url": "https://api.github.com/users/mistakenot/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/mistakenot/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "event": "closed",
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-18T18:41:08Z",
+    "state_reason": null,
+    "intent": null,
+    "performed_via_github_app": null
+  },
+  {
+    "id": 39884930351,
+    "node_id": "HRDE_lADOR7KRvs8AAAABp5aG8M8AAAAJSVO9Lw",
+    "url": "https://api.github.com/repos/mistakenot/auto-stack/issues/events/39884930351",
+    "actor": {
+      "login": "mistakenot",
+      "id": 7852099,
+      "node_id": "MDQ6VXNlcjc4NTIwOTk=",
+      "avatar_url": "https://avatars.githubusercontent.com/u/7852099?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/mistakenot",
+      "html_url": "https://github.com/mistakenot",
+      "followers_url": "https://api.github.com/users/mistakenot/followers",
+      "following_url": "https://api.github.com/users/mistakenot/following{/other_user}",
+      "gists_url": "https://api.github.com/users/mistakenot/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/mistakenot/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/mistakenot/subscriptions",
+      "organizations_url": "https://api.github.com/users/mistakenot/orgs",
+      "repos_url": "https://api.github.com/users/mistakenot/repos",
+      "events_url": "https://api.github.com/users/mistakenot/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/mistakenot/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "event": "head_ref_deleted",
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-18T18:42:39Z",
+    "performed_via_github_app": null
+  }
+]
