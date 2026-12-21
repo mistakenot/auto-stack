@@ -23,9 +23,9 @@ type DropStats struct {
 // the dropped rows, and kept in every partition that does.
 //
 // It is the scoped half of `--full --agent X`: Messages carry no agent column,
-// so they are matched through the session_id of the dropped Session rows. All
-// session partitions are read before any message partition is touched, so the
-// set of dropped Session ids is complete when Messages are filtered.
+// so they are matched through the session_id of the dropped Session rows. The
+// Session rows are removed only after every Message partition is done, so the
+// operation can be retried after a failure or interruption.
 func DropAgents(outputDir string, agents map[string]bool) (DropStats, error) {
 	var stats DropStats
 	if len(agents) == 0 {
@@ -37,35 +37,35 @@ func DropAgents(outputDir string, agents map[string]bool) (DropStats, error) {
 	}
 	defer unlock()
 
-	dropped := map[string]bool{}
 	sessionFiles, err := partitionFiles(filepath.Join(outputDir, "sessions"), "sessions.parquet")
 	if err != nil {
 		return stats, err
 	}
+	messageFiles, err := partitionFiles(filepath.Join(outputDir, "messages"), "messages.parquet")
+	if err != nil {
+		return stats, err
+	}
+
+	// Pass 1, read-only: collect the Session ids to drop.
+	dropped := map[string]bool{}
 	for _, path := range sessionFiles {
-		n, err := filterPartition(path, func(s *model.AgentSession) bool {
-			if agents[s.Agent] {
-				dropped[s.ID] = true
-				return false
-			}
-			return true
-		})
+		rows, err := readExistingParquet[model.AgentSession](path)
 		if err != nil {
-			return stats, err
+			return stats, fmt.Errorf("read %s: %w", path, err)
 		}
-		if n > 0 {
-			stats.Sessions += n
-			stats.Partitions++
+		for i := range rows {
+			if agents[rows[i].Agent] {
+				dropped[rows[i].ID] = true
+			}
 		}
 	}
 	if len(dropped) == 0 {
 		return stats, nil
 	}
 
-	messageFiles, err := partitionFiles(filepath.Join(outputDir, "messages"), "messages.parquet")
-	if err != nil {
-		return stats, err
-	}
+	// Pass 2: Messages first. The Session rows are the only record of which
+	// agent a Message belongs to, so they are removed last: a run that fails or
+	// is interrupted here leaves them in place, and a retry finds the same ids.
 	for _, path := range messageFiles {
 		n, err := filterPartition(path, func(m *model.AgentMessage) bool { return !dropped[m.SessionID] })
 		if err != nil {
@@ -73,6 +73,18 @@ func DropAgents(outputDir string, agents map[string]bool) (DropStats, error) {
 		}
 		if n > 0 {
 			stats.Messages += n
+			stats.Partitions++
+		}
+	}
+
+	// Pass 3: the Session rows.
+	for _, path := range sessionFiles {
+		n, err := filterPartition(path, func(s *model.AgentSession) bool { return !dropped[s.ID] })
+		if err != nil {
+			return stats, err
+		}
+		if n > 0 {
+			stats.Sessions += n
 			stats.Partitions++
 		}
 	}

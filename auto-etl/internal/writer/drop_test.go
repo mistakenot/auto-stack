@@ -105,3 +105,52 @@ func TestDropAgentsRefusesAnUnreadablePartition(t *testing.T) {
 		t.Fatal("the unreadable partition was modified")
 	}
 }
+
+// A failure while dropping Messages must leave the Session rows in place: they
+// are the only agent-to-Message link, so a retry after the fix must still find
+// and drop the Messages.
+func TestDropAgentsIsRetryableAfterAMessageFailure(t *testing.T) {
+	dir := t.TempDir()
+	rows := &model.TransformedRows{
+		Sessions: []model.AgentSession{agentSess("claude-1", "claude", 1), agentSess("codex-1", "codex", 1)},
+		Messages: []model.AgentMessage{
+			sessMsg("claude-1-0", "claude-1", 1), sessMsg("codex-1-0", "codex-1", 1),
+			sessMsg("codex-1-1", "codex-1", 2),
+		},
+	}
+	if err := Write(dir, rows); err != nil {
+		t.Fatal(err)
+	}
+	bad := msgPath(dir, 2026, 2)
+	good, err := os.ReadFile(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad, []byte("not parquet"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := DropAgents(dir, map[string]bool{"codex": true}); err == nil {
+		t.Fatal("expected an error for the unreadable message partition")
+	}
+	sessions, err := readExistingParquet[model.AgentSession](sessPath(dir, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("session rows after a failed drop = %d, want both kept so a retry can finish", len(sessions))
+	}
+
+	if err := os.WriteFile(bad, good, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DropAgents(dir, map[string]bool{"codex": true}); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if _, err := os.Stat(bad); !os.IsNotExist(err) {
+		t.Errorf("the Codex-only message partition should be removed after the retry")
+	}
+	if got := readIDs(t, msgPath(dir, 2026, 1)); len(got) != 1 || !got["claude-1-0"] {
+		t.Errorf("shared message partition = %v, want claude-1-0 only", got)
+	}
+}
