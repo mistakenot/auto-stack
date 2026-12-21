@@ -117,6 +117,7 @@ func newStartCmd(application *app.App) *cobra.Command {
 				return &ExitError{Code: 1, Err: err}
 			}
 			service.SetQuarantineAfter(watchSettings.QuarantineAfterFailures)
+			service.SetGitTimeout(watchSettings.GitTimeoutDuration())
 			if once {
 				if err := writePIDMetadata(); err != nil {
 					return &ExitError{Code: 1, Err: err}
@@ -588,6 +589,11 @@ func newCleanCmd(application *app.App) *cobra.Command {
 			}
 			defer func() { _ = db.Close() }()
 			service := daemon.New(db, application.Backends, nil, application.Now, nil)
+			// Honour git_timeout when the settings are valid; otherwise the
+			// built-in default still bounds every git call clean makes.
+			if watchSettings, err := config.ResolveSettings(application.Backends.Names()); err == nil {
+				service.SetGitTimeout(watchSettings.GitTimeoutDuration())
+			}
 			if err := service.Clean(cmd.Context(), force); err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}

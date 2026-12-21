@@ -80,6 +80,10 @@ type Service struct {
 	// global watch setting quarantine_after_failures). The streak itself lives
 	// in the store (see backoff.go), so it survives a daemon restart.
 	quarantineAfter int
+	// gitTimeout bounds each git command the daemon runs (the global watch
+	// setting git_timeout). git runs inline in the tick under dispatchMu, so
+	// an unbounded hung git would stall every Trigger on the Host.
+	gitTimeout time.Duration
 	// configWarningsSeen dedups repeated config_warning / validation events so the
 	// same warning is logged once rather than every tick. Guarded by dispatchMu.
 	configWarningsSeen map[string]bool
@@ -119,8 +123,24 @@ func New(db *store.Store, backends *backend.Registry, output io.Writer, now func
 		hub:                hub,
 		retentionDays:      defaultRetentionDays,
 		quarantineAfter:    DefaultQuarantineAfter,
+		gitTimeout:         gitx.DefaultTimeout,
 		configWarningsSeen: map[string]bool{},
 	}
+}
+
+// SetGitTimeout sets the bound on each git command the daemon runs. Zero or
+// less restores gitx.DefaultTimeout.
+func (s *Service) SetGitTimeout(d time.Duration) {
+	if d <= 0 {
+		d = gitx.DefaultTimeout
+	}
+	s.gitTimeout = d
+}
+
+// gitContext is the context every daemon git call runs under: each command is
+// bounded by the configured git timeout.
+func (s *Service) gitContext(ctx context.Context) context.Context {
+	return gitx.WithTimeout(ctx, s.gitTimeout)
 }
 
 // SetDefaultBackend sets the Host-level default Backend used for a TaskDef
@@ -1353,7 +1373,7 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 
 	currentSHA := ""
 	if trigger.OnlyIfBranchChanged != "" {
-		currentSHA, err = gitx.BranchHeadSHA(projectPath, trigger.OnlyIfBranchChanged)
+		currentSHA, err = gitx.BranchHeadSHA(s.gitContext(ctx), projectPath, trigger.OnlyIfBranchChanged)
 		if err != nil {
 			// A git failure resolving the branch (e.g. the branch no longer
 			// exists) must neither fire the Trigger nor abort the Project's other
@@ -1367,7 +1387,7 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 				ProjectID: projectID,
 				TriggerID: triggerID,
 				Message:   fmt.Sprintf("trigger %s: resolving branch %q failed; not firing", triggerID, trigger.OnlyIfBranchChanged),
-				Metadata:  map[string]any{"error": err.Error(), "branch": trigger.OnlyIfBranchChanged},
+				Metadata:  withGitTimeout(map[string]any{"error": err.Error(), "branch": trigger.OnlyIfBranchChanged}, err),
 			}); logErr != nil {
 				return logErr
 			}
@@ -1817,7 +1837,7 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 				return s.failRun(ctx, &run, "", err)
 			}
 		}
-		branch, err = gitx.DefaultBranch(run.ProjectPath)
+		branch, err = gitx.DefaultBranch(s.gitContext(ctx), run.ProjectPath)
 		if err != nil {
 			return s.failRun(ctx, &run, "", err)
 		}
@@ -1882,7 +1902,7 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 		case "claude":
 			// A worktree already at the run's path is an earlier attempt's: done.
 			if !isWorktree(worktreePath) {
-				if err := gitx.AddWorktree(run.ProjectPath, worktreePath, branch); err != nil {
+				if err := gitx.AddWorktree(s.gitContext(ctx), run.ProjectPath, worktreePath, branch); err != nil {
 					return s.failRun(ctx, &run, worktreePath, err)
 				}
 				if err := s.logEvent(ctx, &store.EventInput{
@@ -2095,16 +2115,29 @@ func (s *Service) failRun(ctx context.Context, run *model.RunRecord, worktreePat
 			TaskID:    run.TaskID,
 			RunID:     &run.ID,
 			Message:   runErr.Error(),
-			Metadata: map[string]any{
+			Metadata: withGitTimeout(map[string]any{
 				"resource_key": run.ResourceKey,
 				"error":        runErr.Error(),
 				"reason":       reasonStartFailed,
-			},
+			}, runErr),
 		}); logErr != nil {
 			recErr = errors.Join(recErr, logErr)
 		}
 	}
 	return errors.Join(wrapErr, recErr)
+}
+
+// withGitTimeout adds the timed-out git command, its timeout and the
+// remediation to a Watch Event's metadata when err is a git timeout, so the
+// event says which git call hung and what to do without parsing the message.
+func withGitTimeout(meta map[string]any, err error) map[string]any {
+	var timeoutErr *gitx.TimeoutError
+	if errors.As(err, &timeoutErr) {
+		meta["git_command"] = timeoutErr.Command()
+		meta["git_timeout"] = timeoutErr.Timeout.String()
+		meta["remediation"] = timeoutErr.Remediation()
+	}
+	return meta
 }
 
 func (s *Service) removeWorktree(ctx context.Context, run *model.RunRecord, reason string) error {
@@ -2118,7 +2151,7 @@ func (s *Service) removeWorktree(ctx context.Context, run *model.RunRecord, reas
 	// keep is logged once per run (Event lookup) and the worktree_path is left in
 	// place so retention also spares the row. A clean worktree is still removed on
 	// every path.
-	dirty, dirtyErr := gitx.IsDirty(run.WorktreePath)
+	dirty, dirtyErr := gitx.IsDirty(s.gitContext(ctx), run.WorktreePath)
 	if dirtyErr != nil || dirty {
 		seen, err := s.Store.CountRunEventsByType(ctx, run.ID, "worktree_kept_dirty")
 		if err != nil {
@@ -2131,6 +2164,7 @@ func (s *Service) removeWorktree(ctx context.Context, run *model.RunRecord, reas
 			}
 			if dirtyErr != nil {
 				meta["error"] = dirtyErr.Error()
+				meta = withGitTimeout(meta, dirtyErr)
 			}
 			if logErr := s.logEvent(ctx, &store.EventInput{
 				Timestamp: s.Now(),
@@ -2148,7 +2182,7 @@ func (s *Service) removeWorktree(ctx context.Context, run *model.RunRecord, reas
 		}
 		return nil
 	}
-	if err := gitx.RemoveWorktree(run.ProjectPath, run.WorktreePath); err != nil {
+	if err := gitx.RemoveWorktree(s.gitContext(ctx), run.ProjectPath, run.WorktreePath); err != nil {
 		return err
 	}
 	if err := s.logEvent(ctx, &store.EventInput{

@@ -8,8 +8,10 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	sharedconfig "github.com/mistakenot/auto-shared/config"
+	"github.com/mistakenot/auto-watch/internal/gitx"
 	"github.com/mistakenot/auto-watch/internal/model"
 	"github.com/mistakenot/auto-watch/internal/textout"
 )
@@ -28,6 +30,25 @@ type Settings struct {
 	// which a TaskDef is quarantined (no Trigger dispatches it until it is
 	// unquarantined). Zero or absent means the built-in default of 8.
 	QuarantineAfterFailures int `json:"quarantine_after_failures,omitempty"`
+	// GitTimeout is a Go duration string (e.g. "60s") bounding each git
+	// command the daemon runs. A git command still running past it is killed
+	// and fails its dispatch (or skips its Trigger) for this tick. Empty means
+	// the built-in default, DefaultGitTimeout.
+	GitTimeout string `json:"git_timeout,omitempty"`
+}
+
+// DefaultGitTimeout is the git_timeout used when the setting is absent.
+const DefaultGitTimeout = gitx.DefaultTimeout
+
+// GitTimeoutDuration returns the git_timeout setting as a duration, or
+// DefaultGitTimeout when it is empty. Call it only on settings that passed
+// ValidateSettings; an unparseable value also yields the default.
+func (s Settings) GitTimeoutDuration() time.Duration {
+	d, err := time.ParseDuration(strings.TrimSpace(s.GitTimeout))
+	if err != nil || d <= 0 {
+		return DefaultGitTimeout
+	}
+	return d
 }
 
 // SettingsPath returns ~/.auto/watch/settings.json.
@@ -56,6 +77,7 @@ func LoadSettings() (Settings, error) {
 		return Settings{}, err
 	}
 	settings.DefaultBackend = strings.TrimSpace(settings.DefaultBackend)
+	settings.GitTimeout = strings.TrimSpace(settings.GitTimeout)
 	return settings, nil
 }
 
@@ -83,6 +105,17 @@ func ValidateSettings(settings Settings, backends []string) []model.ValidationEr
 			Message: "quarantine_after_failures must be 1 or more; remove it to use the default of 8",
 			Value:   settings.QuarantineAfterFailures,
 		})
+	}
+	if raw := strings.TrimSpace(settings.GitTimeout); raw != "" {
+		if d, err := time.ParseDuration(raw); err != nil || d <= 0 {
+			errs = append(errs, model.ValidationError{
+				Code:    "invalid_git_timeout",
+				Path:    "$.git_timeout",
+				Field:   "git_timeout",
+				Message: "git_timeout must be a positive Go duration such as \"60s\" or \"2m\"; remove it to use the default of " + DefaultGitTimeout.String(),
+				Value:   settings.GitTimeout,
+			})
+		}
 	}
 	return errs
 }
@@ -131,6 +164,8 @@ func ResolveSettings(backends []string) (Settings, error) {
 					path, strings.Join(registered, ", "), model.DefaultBackend))
 			case "quarantine_after_failures":
 				remediations = append(remediations, fmt.Sprintf("set quarantine_after_failures in %s to 1 or more, or remove it to use the default of 8", path))
+			case "git_timeout":
+				remediations = append(remediations, fmt.Sprintf("set git_timeout in %s to a positive duration such as \"60s\", or remove it to use the default of %s", path, DefaultGitTimeout))
 			}
 		}
 		return Settings{}, &SettingsError{

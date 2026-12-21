@@ -1,6 +1,7 @@
 package gitx_test
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,14 +37,14 @@ func initRepo(t *testing.T) string {
 // so FindRepoRoot returns a real error outside a repo (the live error branch
 // that lets `auto watch task list` print its remediation).
 func TestFindRepoRootErrorsOutsideRepo(t *testing.T) {
-	if _, err := gitx.FindRepoRoot(t.TempDir()); err == nil {
+	if _, err := gitx.FindRepoRoot(context.Background(), t.TempDir()); err == nil {
 		t.Fatal("expected an error for a non-repo dir; runGit must not swallow it")
 	}
 }
 
 func TestFindRepoRootInsideRepo(t *testing.T) {
 	dir := initRepo(t)
-	root, err := gitx.FindRepoRoot(dir)
+	root, err := gitx.FindRepoRoot(context.Background(), dir)
 	if err != nil {
 		t.Fatalf("FindRepoRoot: %v", err)
 	}
@@ -57,13 +58,13 @@ func TestFindRepoRootInsideRepo(t *testing.T) {
 // TestDefaultBranchPropagatesErrorOutsideRepo (AC-9): DefaultBranch propagates
 // the CurrentBranch error instead of swallowing it to a nil error.
 func TestDefaultBranchPropagatesErrorOutsideRepo(t *testing.T) {
-	if _, err := gitx.DefaultBranch(t.TempDir()); err == nil {
+	if _, err := gitx.DefaultBranch(context.Background(), t.TempDir()); err == nil {
 		t.Fatal("expected DefaultBranch to propagate the git error outside a repo")
 	}
 }
 
 func TestDefaultBranchInsideRepo(t *testing.T) {
-	branch, err := gitx.DefaultBranch(initRepo(t))
+	branch, err := gitx.DefaultBranch(context.Background(), initRepo(t))
 	if err != nil {
 		t.Fatalf("DefaultBranch: %v", err)
 	}
@@ -75,7 +76,7 @@ func TestDefaultBranchInsideRepo(t *testing.T) {
 // TestBranchHeadSHAErrorsOnMissingBranch (AC-9): BranchHeadSHA surfaces the git
 // error (branch does not exist) that the daemon turns into a system_warning.
 func TestBranchHeadSHAErrorsOnMissingBranch(t *testing.T) {
-	if _, err := gitx.BranchHeadSHA(initRepo(t), "no-such-branch"); err == nil {
+	if _, err := gitx.BranchHeadSHA(context.Background(), initRepo(t), "no-such-branch"); err == nil {
 		t.Fatal("expected a git error for a missing branch")
 	}
 }
@@ -83,7 +84,7 @@ func TestBranchHeadSHAErrorsOnMissingBranch(t *testing.T) {
 // TestIsDirty exercises the phase-4 dirty-worktree guard helper.
 func TestIsDirty(t *testing.T) {
 	dir := initRepo(t)
-	dirty, err := gitx.IsDirty(dir)
+	dirty, err := gitx.IsDirty(context.Background(), dir)
 	if err != nil {
 		t.Fatalf("IsDirty on a clean repo: %v", err)
 	}
@@ -93,7 +94,7 @@ func TestIsDirty(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "untracked.txt"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	dirty, err = gitx.IsDirty(dir)
+	dirty, err = gitx.IsDirty(context.Background(), dir)
 	if err != nil {
 		t.Fatalf("IsDirty on a dirty repo: %v", err)
 	}
@@ -105,7 +106,7 @@ func TestIsDirty(t *testing.T) {
 // TestIsDirtyErrorsOutsideRepo: IsDirty returns the git error outside a repo, so
 // the Clean guard fails closed (keeps the worktree) on error.
 func TestIsDirtyErrorsOutsideRepo(t *testing.T) {
-	if _, err := gitx.IsDirty(t.TempDir()); err == nil {
+	if _, err := gitx.IsDirty(context.Background(), t.TempDir()); err == nil {
 		t.Fatal("IsDirty must return the git error outside a repo")
 	}
 }
@@ -113,7 +114,7 @@ func TestIsDirtyErrorsOutsideRepo(t *testing.T) {
 // TestOriginRemoteStillSwallowsMissingOrigin: OriginRemote keeps its deliberate
 // swallow (via runGitAllowFailure) — a repo with no origin returns ("", nil).
 func TestOriginRemoteStillSwallowsMissingOrigin(t *testing.T) {
-	out, err := gitx.OriginRemote(initRepo(t))
+	out, err := gitx.OriginRemote(context.Background(), initRepo(t))
 	if err != nil {
 		t.Fatalf("OriginRemote must swallow a missing origin, got: %v", err)
 	}

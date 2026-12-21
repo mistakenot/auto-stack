@@ -96,8 +96,14 @@ func openStore(ctx context.Context) (*store.Store, error) {
 }
 
 func requireRepoRoot(cwd string) (string, error) {
-	repoRoot, err := gitx.FindRepoRoot(cwd)
+	// A short-lived CLI call: no caller context to inherit, so gitx's default
+	// timeout bounds it. A timeout is reported as itself, not as "not a repo".
+	repoRoot, err := gitx.FindRepoRoot(context.Background(), cwd)
 	if err != nil {
+		var timeoutErr *gitx.TimeoutError
+		if errors.As(err, &timeoutErr) {
+			return "", &ExitError{Code: 1, Err: err}
+		}
 		return "", &ExitError{
 			Code: 1,
 			Err:  errors.New("current directory is not inside a git repo; run auto watch init inside a repository"),
