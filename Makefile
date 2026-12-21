@@ -1,7 +1,7 @@
 .PHONY: build clean test test-race vet fmt lint dist vulncheck install alloy alloy-models \
        install-hooks install-tools gen-stats check fmt-check stale-refs test-install test-curl-install \
        fixtures verify-fixtures ui-serve \
-       fmt-staged lint-staged vulncheck-if-deps-changed autodoc-fix skills-check turtle-check beads-sync pre-commit \
+       fmt-staged lint-staged vulncheck-if-deps-changed secret-scan autodoc-fix skills-check turtle-check beads-sync pre-commit \
        skills-sync-locked skills-update-check post-merge post-checkout pre-push
 
 BUILD_DIR := bin
@@ -267,7 +267,8 @@ gen-stats:
 # Single entry point for the git pre-commit hook. Each sub-target is also
 # runnable standalone for debugging. Build + test are intentionally excluded
 # (CI runs those); pre-commit covers formatting, lint, vet, vulncheck (gated on
-# go.sum changes), fixture privacy guard, and repo housekeeping.
+# go.sum changes), fixture privacy guard, the staged secret scan, and repo
+# housekeeping.
 
 # Auto-format staged .go files in place and re-stage them: goimports (if installed)
 # fixes imports, then the pinned $(GOFMT) has the final say on layout.
@@ -299,6 +300,17 @@ vulncheck-if-deps-changed:
 	else \
 		echo "pre-commit: vulncheck skipped (no go.sum/go.mod changes)"; \
 	fi
+
+# Secret scan of the staged diff (auto-shared/secretscan): refuses the commit
+# with file, line, rule and remediation for GitHub tokens, credential-bearing
+# URLs, cloud keys, private key blocks, bearer tokens and high-entropy secret
+# assignments. Reviewed exceptions live in .auto/secretscan/allowlist.json.
+# Fails closed: a missing Go toolchain or a build error is an error, not a
+# skip. GIT_DIR/GIT_INDEX_FILE are deliberately NOT stripped for the scan
+# (unlike SKILL_GIT_ENV): `git commit -a` stages into a temporary index that
+# only GIT_INDEX_FILE names. The script strips them for the Go build only.
+secret-scan:
+	@"$(CURDIR)/scripts/secret-scan.sh" staged
 
 # autodoc fix reports doc-code drift; a non-zero exit means it found issues that
 # need attention. This is a blocking check: fix the reported docs (and run
@@ -378,5 +390,5 @@ turtle-check:
 		echo "pre-commit: turtle parse + lint passed"; \
 	fi
 
-pre-commit: fmt-staged fmt-check vet lint-staged stale-refs verify-fixtures vulncheck-if-deps-changed autodoc-fix skills-check turtle-check beads-sync
+pre-commit: fmt-staged fmt-check vet lint-staged stale-refs verify-fixtures vulncheck-if-deps-changed secret-scan autodoc-fix skills-check turtle-check beads-sync
 	@echo "pre-commit: all checks passed"
