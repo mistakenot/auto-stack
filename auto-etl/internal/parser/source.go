@@ -154,10 +154,9 @@ func ParseFiles(sources []Source, files []SourceFile, onProgress ...ProgressFunc
 			st.SkippedFiles = append(st.SkippedFiles, SkippedFile{Path: f.Path, Reason: err.Error()})
 		case len(s.Lines) == 0:
 			st.Empty++
+			st.recordSkippedLines(f.Path, s.SkippedLines)
 		default:
-			if s.SkippedLines > 0 {
-				st.SkippedLines = append(st.SkippedLines, SkippedLines{Path: f.Path, Lines: s.SkippedLines})
-			}
+			st.recordSkippedLines(f.Path, s.SkippedLines)
 			s.Agent = f.Agent
 			sessions = append(sessions, *s)
 			st.Parsed++
@@ -167,6 +166,14 @@ func ParseFiles(sources []Source, files []SourceFile, onProgress ...ProgressFunc
 		}
 	}
 	return sessions, stats
+}
+
+// recordSkippedLines notes a file's malformed lines, whether or not any
+// valid line survived.
+func (a *AgentStats) recordSkippedLines(path string, n int) {
+	if n > 0 {
+		a.SkippedLines = append(a.SkippedLines, SkippedLines{Path: path, Lines: n})
+	}
 }
 
 func parseOne(parse func(string) (*ParsedSession, error), path string) (*ParsedSession, error) {

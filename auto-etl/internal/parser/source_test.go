@@ -3,6 +3,7 @@ package parser
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -261,10 +262,15 @@ func TestParseFilesRecordsSkips(t *testing.T) {
 	if err := os.WriteFile(good, []byte("{\"type\":\"user\",\"sessionId\":\"s1\"}\nnot json\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	allBad := filepath.Join(dir, "all-bad.jsonl")
+	if err := os.WriteFile(allBad, []byte("not json\n{torn\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	missing := filepath.Join(dir, "gone.jsonl")
 	src := ClaudeSource(dir)
 	sessions, stats := ParseFiles([]Source{src}, []SourceFile{
 		{Agent: AgentClaude, Path: good},
+		{Agent: AgentClaude, Path: allBad},
 		{Agent: AgentClaude, Path: missing},
 	})
 	if len(sessions) != 1 {
@@ -274,7 +280,11 @@ func TestParseFilesRecordsSkips(t *testing.T) {
 	if st.Failed != 1 || len(st.SkippedFiles) != 1 || st.SkippedFiles[0].Path != missing || st.SkippedFiles[0].Reason == "" {
 		t.Fatalf("SkippedFiles = %+v (failed %d), want %s with a reason", st.SkippedFiles, st.Failed, missing)
 	}
-	if len(st.SkippedLines) != 1 || st.SkippedLines[0].Path != good || st.TotalSkippedLines() != 1 {
-		t.Fatalf("SkippedLines = %+v, want 1 line in %s", st.SkippedLines, good)
+	if st.Empty != 1 {
+		t.Fatalf("Empty = %d, want 1 (the file with only malformed lines)", st.Empty)
+	}
+	want := []SkippedLines{{Path: good, Lines: 1}, {Path: allBad, Lines: 2}}
+	if !reflect.DeepEqual(st.SkippedLines, want) || st.TotalSkippedLines() != 3 {
+		t.Fatalf("SkippedLines = %+v, want %+v", st.SkippedLines, want)
 	}
 }

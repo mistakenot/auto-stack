@@ -369,6 +369,25 @@ func TestTolerance(t *testing.T) {
 	}
 }
 
+// A session_meta payload that fails to decode is kept as an Unknown record,
+// and must be redacted all the same.
+func TestSessionMetaDecodeFailureIsRedacted(t *testing.T) {
+	line := `{"type":"session_meta","payload":{"id":"t","cli_version":123,"git":{"repository_url":"https://user:token@example.com/o/r.git"}}}`
+	rec, err := DecodeLine([]byte(line), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Kind != KindUnknown || rec.Unknown.DecodeError == "" {
+		t.Fatalf("record = %s %+v, want Unknown with a decode error", rec.Kind, rec.Unknown)
+	}
+	if strings.Contains(string(rec.Payload), "token") {
+		t.Fatalf("credential kept in payload: %s", rec.Payload)
+	}
+	if !strings.Contains(string(rec.Payload), "https://example.com/o/r.git") {
+		t.Fatalf("payload lost the remote: %s", rec.Payload)
+	}
+}
+
 func readAll(t *testing.T, in io.Reader) ([]Record, Summary) {
 	t.Helper()
 	r := NewReader(in)
@@ -443,16 +462,17 @@ func FuzzDecodeLine(f *testing.F) {
 	f.Add([]byte(`{"type":"session_meta","payload":{"id":"x","source":{"subagent":{"thread_spawn":{}}},"git":{"repository_url":"https://u:p@h/x"}}}`))
 	f.Add([]byte(`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","command":"ls"}}}`))
 	f.Add([]byte(`{"type":null,"payload":[]}`))
+	f.Add([]byte(`{"type":"session_meta","payload":{"cli_version":123,"git":{"repository_url":"https://u:p@h/x"}}}`))
 	f.Fuzz(func(t *testing.T, line []byte) {
 		rec, err := DecodeLine(line, 0)
 		if err != nil {
 			return
 		}
 		_ = rec.TypeKey()
+		if rec.Type == lineSessionMeta && urlUserinfo.Match(rec.Payload) {
+			t.Fatalf("credential kept in %s payload: %s", rec.Kind, rec.Payload)
+		}
 		if rec.Kind == KindSessionMeta {
-			if urlUserinfo.Match(rec.Payload) {
-				t.Fatalf("credential kept in payload: %s", rec.Payload)
-			}
 			if g := rec.SessionMeta.Git; g != nil && urlUserinfo.MatchString(g.RepositoryURL) {
 				t.Fatalf("credential kept in repository_url: %q", g.RepositoryURL)
 			}

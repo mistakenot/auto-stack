@@ -261,12 +261,13 @@ func (rec *Record) decodePayload() error {
 	}
 	switch rec.Type {
 	case lineSessionMeta:
+		// Redact first, so an Unknown record from a failed decode keeps no credential.
+		rec.Payload = redactCredentials(rec.Payload)
 		m, err := decodeSessionMeta(payload)
 		if err != nil {
 			return err
 		}
 		rec.Kind, rec.SessionMeta = KindSessionMeta, m
-		rec.Payload = redactCredentials(rec.Payload)
 	case lineTurnContext:
 		var tc TurnContext
 		if err := json.Unmarshal(payload, &tc); err != nil {
