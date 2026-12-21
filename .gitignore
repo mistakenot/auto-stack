@@ -10,6 +10,8 @@ auto-cli/auto
 **/.tmp/
 **/testdata/
 !auto-graph/testdata/
+!auto-etl/internal/parser/testdata/
+!auto-etl/internal/parser/testdata/**
 !auto-graph/e2e/testdata/
 !auto-reflect/internal/rules/testdata/
 !auto-reflect/internal/rules/testdata/**
