@@ -49,6 +49,8 @@ Task options:
 - ` + "`" + `--backend` + "`" + ` — the execution backend the run starts on. Default is ` + "`" + `tmux` + "`" + `; ` + "`" + `herdr` + "`" + ` (needs herdr 0.9.0 or newer running on this Host) opens each run in a herdr Space or tab.
 - ` + "`" + `task create` + "`" + ` replaces the whole task: re-creating it without a flag resets that option to its default.
 
+` + "`" + `trigger create` + "`" + ` on an existing id replaces its schedule and options but keeps its linked tasks. A trigger with no tasks does nothing; ` + "`" + `doctor` + "`" + ` and ` + "`" + `health` + "`" + ` warn about it.
+
 Cron expressions are 5-field (minute hour dom month dow), evaluated in the host's local timezone.
 
 ## File-created trigger — react when new files appear

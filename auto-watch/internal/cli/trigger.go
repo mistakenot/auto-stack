@@ -36,7 +36,28 @@ func newTriggerCreateCmd(application *app.App) *cobra.Command {
 	var onlyIfBranchChanged string
 	cmd := &cobra.Command{
 		Use:   "create",
-		Short: "Create or update a trigger definition",
+		Short: "Create a trigger, or replace the one with the same id, keeping its tasks",
+		Long: `Create a trigger, or replace the one with the same id. Then list its tasks with
+"auto watch trigger add-task".
+
+Replacing keeps the tasks the trigger already lists. Every other option is
+replaced: one you leave out returns to its default. To drop a task, use
+"auto watch trigger remove-task".
+
+Types:
+  cron          fires on a schedule. Needs --cron.
+  file_created  fires when a file matching --glob appears. Files already there
+                on its first check do not fire it. Needs --glob.
+
+Changing an existing trigger to file_created, or changing its --glob, can fire
+it once for files already there that it was not matching before.`,
+		Example: `  auto watch trigger create --id weekday-mornings --cron "0 9 * * 1-5"
+  auto watch trigger add-task --trigger weekday-mornings --task triage-prs
+
+  # Change the schedule; triage-prs stays linked
+  auto watch trigger create --id weekday-mornings --cron "0 8 * * 1-5"
+
+  auto watch trigger create --id new-docs --type file_created --glob "docs/**/*.md"`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			triggerID := config.NormalizeID(id)
 			if triggerID == "" {
@@ -73,11 +94,18 @@ func newTriggerCreateCmd(application *app.App) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// Replacing a Trigger keeps its links: dropping them here would stop
+			// the work without a word. A new Trigger has none to keep.
+			def.Tasks = append(def.Tasks, cfg.Triggers[triggerID].Tasks...)
 			cfg.Triggers[triggerID] = def
 			if err := saveValidatedProjectConfig(repoRoot, cfg, application.Backends.Names()); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Saved trigger %s\n", triggerID)
+			if len(def.Tasks) == 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), "Saved trigger %s (no tasks)\nIt does nothing until you link one: %s\n", triggerID, addTaskCommand(triggerID))
+				return nil
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Saved trigger %s (tasks: %s)\n", triggerID, strings.Join(def.Tasks, ", "))
 			return nil
 		},
 	}
@@ -87,6 +115,11 @@ func newTriggerCreateCmd(application *app.App) *cobra.Command {
 	cmd.Flags().StringVar(&globPattern, "glob", "", "glob pattern relative to project root (file_created triggers)")
 	cmd.Flags().StringVar(&onlyIfBranchChanged, "only-if-branch-changed", "", "only fire when this branch head changes (cron triggers)")
 	return cmd
+}
+
+// addTaskCommand is the command that links a TaskDef to a Trigger.
+func addTaskCommand(triggerID string) string {
+	return "auto watch trigger add-task --trigger " + triggerID + " --task <task-id>"
 }
 
 func newTriggerAddTaskCmd(application *app.App) *cobra.Command {

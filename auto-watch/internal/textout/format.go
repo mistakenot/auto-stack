@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,13 +39,17 @@ func Preview(value string) string {
 	return value[:77] + "..."
 }
 
+// listIndex matches the index that ends the path of a list entry.
+var listIndex = regexp.MustCompile(`\[\d+\]$`)
+
 func FormatValidationErrors(errs []model.ValidationError) string {
 	lines := make([]string, 0, len(errs))
 	for _, err := range errs {
-		// A path that already ends in the field (for example $.default_backend)
-		// is printed as is, not with the field repeated.
+		// A path that already ends in the field (for example $.default_backend,
+		// or $.triggers.daily.tasks[1]) is printed as is, not with the field
+		// repeated.
 		location := err.Path
-		if err.Field != "" && err.Path != err.Field && !strings.HasSuffix(err.Path, "."+err.Field) {
+		if err.Field != "" && err.Path != err.Field && !strings.HasSuffix(listIndex.ReplaceAllString(err.Path, ""), "."+err.Field) {
 			location = err.Path + "." + err.Field
 		}
 		line := fmt.Sprintf("%s (%s): %s", err.Code, location, err.Message)
