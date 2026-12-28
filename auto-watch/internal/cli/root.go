@@ -128,7 +128,7 @@ func requireProjectConfig(cwd string) (string, model.ProjectConfig, error) {
 }
 
 func saveValidatedProjectConfig(repoRoot string, cfg model.ProjectConfig, backends []string) error {
-	if errs := config.ValidateProjectConfig(cfg, backends); len(errs) > 0 {
+	if errs := config.ValidateProjectConfig(repoRoot, cfg, backends); len(errs) > 0 {
 		return &ExitError{
 			Code: 1,
 			Err:  fmt.Errorf("project config is invalid:\n%s", textout.FormatValidationErrors(errs)),

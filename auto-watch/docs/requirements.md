@@ -1,5 +1,5 @@
 ---
-hash: "e886048b"
+hash: "eb73a1ef"
 id: "50e72364"
 read_when: "planning autowatch CLI surface and task scheduling behavior"
 summary: "V1 requirements for autowatch — a cron-driven daemon that monitors repositories and launches bash or Claude Code tasks in response."
@@ -16,10 +16,10 @@ Not a replacement for git hooks or CI/CD. Designed for background, longer-runnin
 
 **In scope:**
 - Trigger types: cron schedules, file creation (glob-based)
-- Two task types: `bash` (run a shell command) and `claude` (start a Claude Code session in a worktree)
+- Two task types: `bash` (run a shell command) and `claude` (start a Claude Code session, in a worktree unless the task is `readonly`)
 - Imperative CLI for task/trigger CRUD — commands modify `project.json` directly
 - Execution: tmux sessions (abstracted behind an interface for future swapping)
-- Task isolation: claude tasks run in their own git worktree; bash tasks run in the project directory
+- Task isolation: claude tasks run in their own git worktree (or, when `readonly`, in the project directory without being able to change it); bash tasks run in the project directory
 - Worktree cleanup: auto-delete after 24 hours on next tick
 - Manual task execution via `autowatch task run` for testing
 
@@ -112,7 +112,7 @@ After configuring tasks and triggers:
 }
 ```
 
-**`claude`** — starts a Claude Code session. Creates a git worktree from the default branch, launches `claude --dangerously-skip-permissions -p "<prompt>"` inside it. Scheduled runs are assumed to be executing in a trusted automation environment such as a VPC. (v2 will support PR head branches.)
+**`claude`** — starts a Claude Code session. By default, creates a git worktree from the default branch, launches `claude --dangerously-skip-permissions -p "<prompt>"` inside it. Scheduled runs are assumed to be executing in a trusted automation environment such as a VPC. (v2 will support PR head branches.)
 
 ```json
 {
@@ -120,6 +120,26 @@ After configuring tasks and triggers:
   "prompt": "/regression-review on commits from last 24 hours"
 }
 ```
+
+A `claude` task with `readonly` runs in the project directory instead of a worktree, with every file in the repo, including `.git`, read-only. Use it for agents that need repo context but do not change code. `writable` lists the folders that stay writable:
+
+```json
+{
+  "type": "claude",
+  "prompt": "/triage-prs",
+  "readonly": true,
+  "writable": [".beads", "docs/reports"]
+}
+```
+
+> **Not supported yet.** The fields are validated and stored, but the daemon and `autowatch task run` refuse to run a `readonly` task (a daemon run fails with reason `start_failed`). They never fall back to a worktree or to write access.
+
+Rules, each reported as a structured validation error:
+- `readonly` is only for `claude` tasks (`readonly_requires_claude`), and `writable` is only valid with `readonly` (`writable_requires_readonly`).
+- Each `writable` entry is a folder relative to the repo root in its normalised form (`docs`, not `./docs` or `docs/`), with no glob characters (`* ? [ ] { } \`). After resolving symlinks it must be inside the repo, and not the repo root, `.git` or anything under it (`invalid_writable`). An entry may appear only once (`duplicate_writable`).
+- Whether the folder exists is not checked here, so a config stays valid on a Host where it is not there yet.
+
+**Upgrade every daemon first.** `project.json` is decoded strictly, so a daemon older than these fields (v0.33.0 and earlier) rejects the whole project config on `unknown field "readonly"` and skips the project, including its other triggers. Upgrade and restart every daemon that serves the project before committing a config that uses `readonly` or `writable`. Configs that do not use them are unchanged.
 
 ### Trigger types
 
@@ -207,8 +227,10 @@ Flags:
 - `--claude <prompt>` — Claude Code prompt (mutually exclusive with `--bash`)
 - `--timeout <duration>` — optional Go duration (e.g. `30m`, `2h`) bounding each run; must be greater than zero. Default 2h.
 - `--backend <name>` — optional execution Backend; must name a registered Backend. Default `tmux`.
+- `--readonly` — `claude` tasks only: run in the project directory with the repo read-only. Not supported yet: runs are refused (see Task types).
+- `--writable <folder>` — a folder in the repo a `--readonly` task may write to; repeat for more. The value is trimmed and normalised (`docs/` is stored as `docs`).
 
-Exactly one of `--bash` or `--claude` must be provided. Overwrites if the task ID already exists: the TaskDef is replaced whole, so a `--timeout` or `--backend` that is not repeated goes back to its default. An invalid `--timeout` or `--backend` fails with an error naming the flag and writes nothing.
+Exactly one of `--bash` or `--claude` must be provided. Overwrites if the task ID already exists: the TaskDef is replaced whole, so a `--timeout`, `--backend`, `--readonly` or `--writable` that is not repeated goes back to its default. An invalid value for any of them fails with an error naming the flag and writes nothing.
 
 ### `autowatch task run`
 
@@ -219,7 +241,7 @@ autowatch task run --id run-etl
 ```
 
 For `bash` tasks: executes the command in the project directory, streams output.
-For `claude` tasks: creates a worktree, starts Claude Code, blocks until complete.
+For `claude` tasks: creates a worktree, starts Claude Code, blocks until complete. A `readonly` task is refused (not supported yet).
 
 ### `autowatch task list`
 
@@ -229,7 +251,7 @@ Lists all tasks defined in the project config.
 autowatch task list
 ```
 
-Each task shows its configured `backend` and `timeout`. In `--json` both keys are always present and an empty string means the default is in effect; in text mode they are the third and fourth tab-separated columns (`id`, `type`, `backend`, `timeout`, `preview`) and an unset value prints as `-`.
+Each task shows its configured `backend`, `timeout`, `readonly` and `writable`. In `--json` all four keys are always present: an empty `backend` or `timeout` means the default is in effect, and `writable` is `[]` when unset. Text mode prints tab-separated columns (`id`, `type`, `backend`, `timeout`, failure state, readonly, `preview`); an unset value prints as `-`, and the readonly column reads `readonly` or `readonly,writable=.beads`.
 
 ### `autowatch task remove`
 

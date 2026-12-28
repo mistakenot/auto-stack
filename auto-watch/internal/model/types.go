@@ -31,6 +31,12 @@ type TaskDef struct {
 	// Timeout is a Go duration string (e.g. "30m") bounding a run; empty means
 	// the 2h default. Validated with time.ParseDuration and must be > 0.
 	Timeout string `json:"timeout,omitempty"`
+	// Readonly runs a claude task in the Project's primary checkout with every
+	// file in it, .git included, read-only, instead of in a worktree of its own.
+	Readonly bool `json:"readonly,omitempty"`
+	// Writable lists folders, relative to the repo root, that a Readonly task
+	// may still write to. A folder need not exist when the config is validated.
+	Writable []string `json:"writable,omitempty"`
 }
 
 type TriggerDef struct {

@@ -200,7 +200,7 @@ func newTriggerListCmd(application *app.App) *cobra.Command {
 		Use:   "list",
 		Short: "List trigger definitions",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, cfg, err := requireProjectConfig(application.CWD)
+			repoRoot, cfg, err := requireProjectConfig(application.CWD)
 			if err != nil {
 				return err
 			}
@@ -216,7 +216,7 @@ func newTriggerListCmd(application *app.App) *cobra.Command {
 			errs := []model.ValidationError{}
 			taskSet := map[string]struct{}{}
 			for id, task := range cfg.Tasks {
-				if len(config.ValidateTaskEntry(id, task, application.Backends.Names())) == 0 {
+				if len(config.ValidateTaskEntry(repoRoot, id, task, application.Backends.Names())) == 0 {
 					taskSet[id] = struct{}{}
 				}
 			}

@@ -25,7 +25,9 @@ var (
 // ValidateProjectConfig validates a project config. backends is the set of
 // registered Backend names (from the Backend registry), threaded through so a
 // TaskDef's backend can be checked against what is actually registered.
-func ValidateProjectConfig(cfg model.ProjectConfig, backends []string) []model.ValidationError {
+// repoRoot is the Project's checkout, which a TaskDef's writable folders are
+// resolved against.
+func ValidateProjectConfig(repoRoot string, cfg model.ProjectConfig, backends []string) []model.ValidationError {
 	errs := []model.ValidationError{}
 	if !idPattern.MatchString(cfg.ID) {
 		errs = append(errs, model.ValidationError{
@@ -44,7 +46,7 @@ func ValidateProjectConfig(cfg model.ProjectConfig, backends []string) []model.V
 	sort.Strings(taskNames)
 	for _, id := range taskNames {
 		taskIDs[id] = struct{}{}
-		errs = append(errs, ValidateTaskEntry(id, cfg.Tasks[id], backends)...)
+		errs = append(errs, ValidateTaskEntry(repoRoot, id, cfg.Tasks[id], backends)...)
 	}
 	triggerNames := make([]string, 0, len(cfg.Triggers))
 	for id := range cfg.Triggers {
@@ -61,7 +63,8 @@ func ValidateProjectConfig(cfg model.ProjectConfig, backends []string) []model.V
 // ValidateTaskEntry validates one TaskDef. backends is the set of registered
 // Backend names; a non-empty def.Backend not among them is an unknown_backend
 // error. An empty def.Backend is always valid (it means the default Backend).
-func ValidateTaskEntry(id string, def model.TaskDef, backends []string) []model.ValidationError {
+// repoRoot is the Project's checkout, which def.Writable is resolved against.
+func ValidateTaskEntry(repoRoot, id string, def model.TaskDef, backends []string) []model.ValidationError {
 	errs := []model.ValidationError{}
 	path := "$.tasks." + id
 	if !idPattern.MatchString(id) {
@@ -98,6 +101,7 @@ func ValidateTaskEntry(id string, def model.TaskDef, backends []string) []model.
 			})
 		}
 	}
+	errs = append(errs, validateReadonly(repoRoot, path, &def)...)
 	switch def.Type {
 	case "bash":
 		if strings.TrimSpace(def.Command) == "" {

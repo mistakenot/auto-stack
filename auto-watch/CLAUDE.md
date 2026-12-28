@@ -76,6 +76,14 @@ Exit semantics are identical across adapters because the wrapper, not the adapte
 
 Both are set with `auto watch task create --timeout <duration> --backend <name>` (create replaces the TaskDef whole, so an omitted flag resets to the default) and shown by `auto watch task list` as `backend` / `timeout` (empty string in JSON, `-` in text, means the default).
 
+### TaskDef `readonly` and `writable`
+
+`readonly` (bool) means a claude TaskDef runs in the Project's primary checkout with the repo read-only, not in a worktree; `writable` ([]string) lists the folders that stay writable. Set with `task create --readonly --writable <folder>` (repeatable, normalised by the CLI) and shown by `task list`.
+
+- **Not supported yet.** `runner.CheckReadonlySupported` refuses a readonly TaskDef in both `startWorker` (through `failRun`, so `start_failed` and backoff) and `auto watch task run`. auto-rorv.3 replaces it.
+- **Validation** is `validateReadonly` in `internal/config/readonly.go`, part of `ValidateTaskEntry`, which takes the Project's checkout path because `writable` entries are resolved through symlinks against it. Folder existence is deliberately not checked.
+- **Rollout.** `LoadProjectConfig` rejects unknown fields, so a daemon at v0.33.0 or older skips the whole Project once its config uses either field. Both are `omitempty`; keep any new TaskDef field that way.
+
 ### Host default: `default_backend`
 
 `~/.auto/watch/settings.json` (`config.SettingsPath()`, optional) holds Host-level watch settings: `default_backend` (below), `quarantine_after_failures` (see "Failure backoff and quarantine") and `git_timeout` (see "git timeout").
