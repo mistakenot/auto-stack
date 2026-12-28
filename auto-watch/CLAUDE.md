@@ -37,13 +37,13 @@ Exit semantics are identical across adapters because the wrapper, not the adapte
 
 ### The read-only launcher
 
-`backend.ReadOnlyCommand(*ReadOnlySpec)` (`auto-shared/backend/readonly.go`) wraps an inner command so that it and its children see a repo read-only, `.git` included, except for the listed `Writable` folders. The result is a bash command line: pass it as `LaunchSpec.Command`, or run it with `bash -c` in the foreground (`backend.ShellJoin` builds a `Command` from an argument list). `launch.sh` stays outside the namespace, so `output.log` and `exit-code` work as for any other Run. Nothing in the daemon calls it yet (bead auto-rorv.3).
+`backend.ReadOnlyCommand(*ReadOnlySpec)` (`auto-shared/backend/readonly.go`) wraps an inner command so that it and its children see a repo read-only, `.git` included, except for the listed `Writable` folders. The result is a bash command line: pass it as `LaunchSpec.Command`, or run it with `bash -c` in the foreground (`backend.ShellJoin` builds a `Command` from an argument list). `launch.sh` stays outside the namespace, so `output.log` and `exit-code` work as for any other Run. `startWorker` and `auto watch task run` call it for a readonly TaskDef (see "TaskDef `readonly` and `writable`").
 
 - It is a private user and mount namespace from util-linux `unshare` with a read-only bind mount, not `systemd-run -p ReadOnlyPaths=`: ending the `systemd-run` client leaves the command alive, so `Stop` would leak it. Every step is an `exec`, so `Stop` works as for an unwrapped Run.
 - It fails closed: a missing writable folder, a folder that resolves outside the repo or into `.git`, a linked worktree (its git folder is elsewhere) or a failed mount exits non-zero (`backend.ReadOnlySetupExitCode`, 96, when the script itself refuses) and the inner command does not run.
 - `backend.ProbeReadOnly(ctx)` performs a real launch in a temp directory and returns `Available`, or a `Reason` and `Remediation`. Ubuntu 24.04 restricts this by default through `kernel.apparmor_restrict_unprivileged_userns=1`.
 - Limits: it guards against accidents, not a determined escape (a command can ask tmux, herdr or systemd to write). `sudo` does not work inside, and other users' files show as owned by `nobody`. As for any Run, `Stop` hangs up the terminal, so a process that detaches itself (`nohup`, `setsid`) survives it.
-- **Tests.** `make test-readonly-e2e` (kernel and tmux) and `make test-readonly-systemd` (needs `systemctl --user`). Both set `AUTOWATCH_E2E=1`, use no Claude and no mocks, and fail rather than skip when a prerequisite is missing. CI runs them in the `readonly-e2e` job.
+- **Tests.** `make test-readonly-e2e` (kernel and tmux; also runs `TestReadOnlyE2E*` in `auto-watch/e2e`, which drive the daemon and `task run` with the stub claude) and `make test-readonly-systemd` (needs `systemctl --user`). Both set `AUTOWATCH_E2E=1`, use no Claude and no mocks, and fail rather than skip when a prerequisite is missing. CI runs them in the `readonly-e2e` job.
 
 ### The herdr adapter
 
@@ -80,7 +80,11 @@ Both are set with `auto watch task create --timeout <duration> --backend <name>`
 
 `readonly` (bool) means a claude TaskDef runs in the Project's primary checkout with the repo read-only, not in a worktree; `writable` ([]string) lists the folders that stay writable. Set with `task create --readonly --writable <folder>` (repeatable, normalised by the CLI) and shown by `task list`.
 
-- **Not supported yet.** `runner.CheckReadonlySupported` refuses a readonly TaskDef in both `startWorker` (through `failRun`, so `start_failed` and backoff) and `auto watch task run`. auto-rorv.3 replaces it.
+- **Start.** `startWorker` and `auto watch task run` both call `runner.CheckReadonly`: the Project path is a primary checkout, it is on the default branch (dirty is fine), every writable folder exists, and `backend.ProbeReadOnly` passes. A failure goes through `failRun` (`start_failed`, normal backoff). There is no fallback to a worktree or to write access. The branch check is point-in-time: a person can still switch branch during the run.
+- **No worktree.** A readonly run has an empty `worktree_path`, so do not take `task_type` `claude` to mean "has a worktree".
+- **Record.** The `task_reserved` Event's metadata carries `readonly` and `writable` for a readonly run, and `run get` reads them from there (`null` when that Event is gone).
+- **Doctor.** The `readonly` check appears only when a registered Project has a readonly TaskDef, and fails with the probe's reason and remediation.
+- **Validated on every path.** `task run` and the `task.dispatch` RPC validate the TaskDef before running it, as the Triggers do, so a hand-edited `writable` without `readonly` is refused.
 - **Validation** is `validateReadonly` in `internal/config/readonly.go`, part of `ValidateTaskEntry`, which takes the Project's checkout path because `writable` entries are resolved through symlinks against it. Folder existence is deliberately not checked.
 - **Rollout.** `LoadProjectConfig` rejects unknown fields, so a daemon at v0.33.0 or older skips the whole Project once its config uses either field. Both are `omitempty`; keep any new TaskDef field that way.
 
@@ -156,12 +160,13 @@ A TaskDef's failure streak is stored per (Project, TaskDef) in the `task_failure
 
 - **Backoff.** After n consecutive failures no Trigger dispatches the TaskDef for min(2^(n-1), 64) minutes after the last failure (1, 2, 4 … 64). A skip is a `task_backoff` Event. Every failure reason counts toward backoff except `cancelled`.
 - **Quarantine.** Only failures of the task itself count: `exit_nonzero`, `exit_unrecorded` and `timed_out` (`taskFailure` in `backoff.go`). Infrastructure failures — `start_failed`, `session_lost`, `backend_unavailable`, and a pending run abandoned without starting — back the TaskDef off but never quarantine it and do not count toward the threshold, so a tmux outage heals by itself once Start works again. The task failure that brings `task_failures` (task failures since the last success, not necessarily in a row) to `quarantine_after_failures` (global watch setting in `~/.auto/watch/settings.json`, default 8 — about two hours of backoff; read once at `auto watch start`; a negative value stops the start and fails doctor's `watch_settings` check, both through `config.ResolveSettings`) quarantines the TaskDef: no Trigger dispatches it. It is reported once, as a `task_quarantined` Event and a `watch.task.quarantined` bus event, both carrying the remediation; skips after that are silent. `auto watch health` lists it as a `task_quarantined` issue until it is lifted.
+- **One failure costs no other fire.** A TaskDef that cannot start does not stop the other TaskDefs of its Trigger, or the Project's later Triggers, on that tick. This holds for every Trigger type.
 - **Owed fires.** A cursor-advancing Trigger (file_created, branch-changed cron) records an owed fire with reason `backoff` or `quarantined`, so the fire is delivered once the TaskDef is eligible again.
 - **Inspect.** `auto watch task list` shows `consecutive_failures`, `task_failures`, `quarantined`, `last_failure_at`, `quarantined_at` and `next_eligible_at` per TaskDef (text mode: a `-` / `failing(n)` / `quarantined(n)` column before the preview). It never creates the store.
 - **Clear.** Three things clear the streak, quarantine included. A clear zeroes the row in place and keeps its definition hash (the row is created, stamped, by `Dispatch` before it reserves a run), so a run that fails after another run of the same TaskDef succeeded still lands on a stamped row:
   - `auto watch task unquarantine <project> <task>` (JSON by default, `--text`). It writes the store directly and logs `task_unquarantined`; the running daemon picks it up on the next tick. It also clears a streak that is only backing off, and is a successful no-op on a healthy TaskDef; an unknown Project or TaskDef fails.
   - A successful run. A manual `task.run` of a quarantined TaskDef is allowed (the RPC path is not gated); if it fails the quarantine stays and is not reported again.
-  - A changed definition: the TaskDef's type, command or prompt differs from the one the streak was earned against (`daemon.TaskConfigHash`), logged as `task_streak_cleared`. Changing only `backend` or `timeout` keeps the streak.
+  - A changed definition: the TaskDef's type, command, prompt, `readonly` or `writable` differs from the one the streak was earned against (`daemon.TaskConfigHash`), logged as `task_streak_cleared`. Changing only `backend` or `timeout` keeps the streak.
 
 ## Doctor
 

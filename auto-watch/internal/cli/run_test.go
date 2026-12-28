@@ -213,6 +213,64 @@ func TestRunListFilters(t *testing.T) {
 	}
 }
 
+// TestRunGetReadonly: readonly and writable come from the run's task_reserved
+// Event. Without that Event they are null (not on record), never false.
+func TestRunGetReadonly(t *testing.T) {
+	fx := seedRuns(t)
+	dbPath, err := watchconfig.DBPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	for id, meta := range map[int64]map[string]any{
+		fx.failedC: {"readonly": true, "writable": []string{".beads", "docs/a b"}},
+		fx.running: {"resource_key": "rk-run"},
+	} {
+		if _, err := db.InsertEvent(context.Background(), &store.EventInput{
+			Timestamp: time.Now(), Level: "info", EventType: "task_reserved", RunID: &id, Message: "reserved", Metadata: meta,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name               string
+		id                 int64
+		readonly, writable string
+		text               string
+	}{
+		{"readonly", fx.failedC, "true", `[".beads","docs/a b"]`, "readonly: true\nwritable: .beads, docs/a b\n"},
+		{"not readonly", fx.running, "false", "[]", "readonly: false\nwritable: \n"},
+		{"not on record", fx.completedB, "null", "null", "readonly: null\nwritable: null\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, code := fx.env.RunCLI(fx.env.Home, "run", "get", itoa(tc.id))
+			if code != 0 {
+				t.Fatalf("run get exit %d, stderr: %s", code, stderr)
+			}
+			var got struct {
+				Readonly *bool    `json:"readonly"`
+				Writable []string `json:"writable"`
+			}
+			if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+				t.Fatal(err)
+			}
+			readonly, _ := json.Marshal(got.Readonly)
+			writable, _ := json.Marshal(got.Writable)
+			if string(readonly) != tc.readonly || string(writable) != tc.writable {
+				t.Fatalf("readonly %s writable %s, want %s and %s", readonly, writable, tc.readonly, tc.writable)
+			}
+			stdout, _, _ = fx.env.RunCLI(fx.env.Home, "run", "get", itoa(tc.id), "--text")
+			if !strings.Contains(stdout, tc.text) {
+				t.Fatalf("text = %q, want it to contain %q", stdout, tc.text)
+			}
+		})
+	}
+}
+
 // TestRunGetFullProjection (AC-13): `run get <id>` is a CLI-owned projection of
 // the WHOLE RunRecord with the exact key set, binding, null semantics and an
 // 8 KiB output_tail ending in the path breadcrumb when truncated.
@@ -231,7 +289,7 @@ func TestRunGetFullProjection(t *testing.T) {
 		"task_type", "resource_key", "branch", "state", "failure_reason", "exit_code",
 		"started_at", "completed_at", "deadline_at", "binding", "runtime_dir",
 		"output_path", "exit_path", "worktree_path", "error_message", "output_tail",
-		"agent_session_id",
+		"agent_session_id", "readonly", "writable",
 	}
 	assertExactKeys(t, obj, wantKeys)
 	if got := string(obj["agent_session_id"]); got != `"`+seedAgentSessionID+`"` {

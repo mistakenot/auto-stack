@@ -13,6 +13,7 @@ import (
 	"github.com/mistakenot/auto-watch/internal/config"
 	"github.com/mistakenot/auto-watch/internal/model"
 	"github.com/mistakenot/auto-watch/internal/store"
+	"github.com/mistakenot/auto-watch/internal/textout"
 )
 
 type DispatchParams struct {
@@ -103,6 +104,11 @@ func (h *Handlers) handleTaskDispatch(ctx context.Context, params json.RawMessag
 	task, ok := projectCfg.Tasks[p.TaskID]
 	if !ok {
 		return nil, &rpc.Error{Code: rpc.InvalidParams, Message: fmt.Sprintf("unknown taskId %q in project %q", p.TaskID, p.ProjectID)}
+	}
+
+	// Triggers dispatch only TaskDefs that validate; this path must too.
+	if errs := config.ValidateTaskEntry(projectPath, p.TaskID, task, h.svc.Backends.Names()); len(errs) > 0 {
+		return nil, &rpc.Error{Code: rpc.InternalError, Message: fmt.Sprintf("task %q is invalid in the project config: %s", p.TaskID, textout.FormatValidationErrors(errs))}
 	}
 
 	now := time.Now()

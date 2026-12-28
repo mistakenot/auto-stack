@@ -208,7 +208,7 @@ func (s *Service) Dispatch(ctx context.Context, in *store.ReserveRunInput, task 
 		TaskID:    in.TaskID,
 		RunID:     &runID,
 		Message:   fmt.Sprintf("reserved run %d", runID),
-		Metadata:  map[string]any{"resource_key": in.ResourceKey},
+		Metadata:  reservedMetadata(in.ResourceKey, &task),
 	})
 	if err := s.startWorker(ctx, runID, task); err != nil {
 		run, loadErr := s.Store.GetRun(ctx, runID)
@@ -229,6 +229,18 @@ func (s *Service) Dispatch(ctx context.Context, in *store.ReserveRunInput, task 
 		return runID, err
 	}
 	return runID, nil
+}
+
+// reservedMetadata is the task_reserved Event's metadata. It is where a run's
+// readonly and writable are recorded (`run get` reads them from it): every run
+// has this Event, including one whose start then fails.
+func reservedMetadata(resourceKey string, task *model.TaskDef) map[string]any {
+	meta := map[string]any{"resource_key": resourceKey}
+	if task.Readonly {
+		meta["readonly"] = true
+		meta["writable"] = append([]string{}, task.Writable...)
+	}
+	return meta
 }
 
 // Cancel transitions a run to failed, killing its session if running. It is
@@ -1372,8 +1384,8 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 	// A branch-changed cron advances its last_branch_sha cursor below whether or
 	// not every TaskDef dispatched, so a skipped TaskDef's fire would be lost: for
 	// that Trigger we record an owed fire for any TaskDef that is deduped, backed
-	// off, or whose Start fails. A plain cron advances no such cursor, so its skip
-	// semantics are unchanged (no owed fire; a Start failure still returns).
+	// off, or whose Start fails. A plain cron advances no such cursor, so it
+	// records none: a TaskDef it could not start waits for the next due minute.
 	branchFilter := trigger.OnlyIfBranchChanged != ""
 
 	if eval.CatchUp {
@@ -1398,7 +1410,7 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 			}
 			continue
 		}
-		_, err = s.Dispatch(ctx, &store.ReserveRunInput{
+		runID, err := s.Dispatch(ctx, &store.ReserveRunInput{
 			ProjectID:   projectID,
 			ProjectPath: projectPath,
 			TriggerID:   triggerID,
@@ -1441,9 +1453,15 @@ func (s *Service) evaluateTrigger(ctx context.Context, now time.Time, projectID,
 				}
 				continue
 			}
-			// The due minute is consumed even though this dispatch failed: store
-			// the cursor so the next tick does not fire the Trigger's other
-			// TaskDefs a second time as a catch-up.
+			if runID != 0 {
+				// The run was reserved and its start failed: failRun has recorded
+				// that and backed the TaskDef off. It must not cost the Trigger's
+				// other TaskDefs, or the Project's later Triggers, their fire.
+				continue
+			}
+			// No run could be reserved, so the store is failing. The due minute is
+			// consumed all the same: store the cursor so the next tick does not
+			// fire the TaskDefs already started a second time as a catch-up.
 			return errors.Join(err, s.Store.UpsertTriggerState(ctx, &model.TriggerStateRecord{
 				ProjectID:     projectID,
 				TriggerID:     triggerID,
@@ -1755,9 +1773,6 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	if err != nil {
 		return err
 	}
-	if err := runner.CheckReadonlySupported(&task); err != nil {
-		return s.failRun(ctx, &run, "", err)
-	}
 	runsDir, err := config.RunsDir()
 	if err != nil {
 		return err
@@ -1792,6 +1807,16 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 			if err != nil {
 				return s.failRun(ctx, &run, "", err)
 			}
+		}
+		if task.Readonly {
+			// In the primary checkout, with no worktree. A check that fails
+			// fails the run: there is no fallback to a worktree or to write
+			// access.
+			branch, err = runner.CheckReadonly(s.gitContext(ctx), run.ProjectPath, task.Writable)
+			if err != nil {
+				return s.failRun(ctx, &run, "", err)
+			}
+			break
 		}
 		branch, err = gitx.DefaultBranch(s.gitContext(ctx), run.ProjectPath)
 		if err != nil {
@@ -1856,8 +1881,9 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 				return s.failRun(ctx, &run, worktreePath, fmt.Errorf("write command.txt: %w", err))
 			}
 		case "claude":
-			// A worktree already at the run's path is an earlier attempt's: done.
-			if !isWorktree(worktreePath) {
+			// A readonly run has no worktree. One already at the run's path is an
+			// earlier attempt's: done.
+			if worktreePath != "" && !isWorktree(worktreePath) {
 				if err := gitx.AddWorktree(s.gitContext(ctx), run.ProjectPath, worktreePath, branch); err != nil {
 					return s.failRun(ctx, &run, worktreePath, err)
 				}
@@ -1878,7 +1904,9 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 					return s.failRun(ctx, &run, worktreePath, err)
 				}
 			}
-			s.crashPoint(CrashAfterWorktreeCreate)
+			if worktreePath != "" {
+				s.crashPoint(CrashAfterWorktreeCreate)
+			}
 			prompt := runner.BuildPrompt(run.ProjectID, run.TriggerType, run.TriggerID, run.ResourceKey, branch, task.Prompt)
 			if err := os.WriteFile(promptFile, []byte(prompt), 0o644); err != nil {
 				return s.failRun(ctx, &run, worktreePath, fmt.Errorf("write prompt.txt: %w", err))
@@ -1891,6 +1919,17 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 		innerCmd, err := runner.InnerCommand(task.Type, agentSessionID)
 		if err != nil {
 			return s.failRun(ctx, &run, worktreePath, err)
+		}
+		if task.Readonly {
+			innerCmd, err = backend.ReadOnlyCommand(&backend.ReadOnlySpec{
+				RepoRoot: run.ProjectPath,
+				Writable: task.Writable,
+				RunDir:   runDir,
+				Command:  innerCmd,
+			})
+			if err != nil {
+				return s.failRun(ctx, &run, worktreePath, err)
+			}
 		}
 		launchScript, err := backend.WriteLaunchScript(&backend.LaunchSpec{
 			RunDir:     runDir,

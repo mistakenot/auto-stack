@@ -24,6 +24,7 @@ const (
 	ModeSucceed         = "succeed"
 	ModeFail            = "fail"
 	ModeHang            = "hang"
+	ModeWrite           = "write" // write:<path>
 	ModeEmptySuccess    = "empty-success"
 	ModeDieSilently     = "die-silently"
 	ModePartialExitFile = "partial-exit-file"

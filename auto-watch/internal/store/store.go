@@ -551,6 +551,24 @@ func (s *Store) CountRunEventsByType(ctx context.Context, runID int64, eventType
 	return count, nil
 }
 
+// RunEventMetadata returns the metadata of a run's latest Event of the given
+// type. found is false when there is none: it was never logged, or retention
+// has pruned it.
+func (s *Store) RunEventMetadata(ctx context.Context, runID int64, eventType string) (metadata map[string]any, found bool, err error) {
+	var raw string
+	err = s.db.QueryRowContext(ctx, `SELECT metadata_json FROM events WHERE run_id = ? AND event_type = ? ORDER BY id DESC LIMIT 1`, runID, eventType).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("read run event metadata: %w", err)
+	}
+	if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
+		return nil, false, fmt.Errorf("decode metadata of run %d's %s event: %w", runID, eventType, err)
+	}
+	return metadata, true, nil
+}
+
 // RunExists reports whether a run row with the given id is present. Clean's
 // orphan-dir sweep uses it to tell a leftover runs/<id> directory (no row) from
 // one a live or retained run still owns.

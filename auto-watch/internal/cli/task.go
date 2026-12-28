@@ -54,9 +54,10 @@ An existing task with the same id is replaced whole: a --timeout, --backend,
 
 By default a --claude task gets its own git worktree. With --readonly it runs
 in the main checkout and cannot change it, except in --writable folders.
-Readonly tasks can be saved but not run yet: the daemon and task run refuse
-them. An auto older than this one rejects a project config that uses readonly
-and skips the whole project, so upgrade and restart every daemon first.`,
+A readonly run starts only while that checkout is on the default branch and
+every --writable folder exists; otherwise it fails with the reason. An auto at
+v0.33.0 or older rejects a project config that uses readonly and skips the
+whole project, so upgrade and restart every daemon first.`,
 		Example: `  # Reads the repo, never changes it
   auto watch task create --id triage-prs --claude "/triage-prs" --readonly --timeout 30m
   # Same, and may file beads
@@ -112,7 +113,7 @@ and skips the whole project, so upgrade and restart every daemon first.`,
 	cmd.Flags().StringVar(&claudePrompt, "claude", "", "Claude prompt to run")
 	cmd.Flags().StringVar(&timeout, "timeout", "", "run timeout as a Go duration, e.g. 30m or 2h (default 2h)")
 	cmd.Flags().StringVar(&backendName, "backend", "", "execution backend to run on (default tmux)")
-	cmd.Flags().BoolVar(&readonly, "readonly", false, "run in the main checkout with every file in it, including .git, read-only; Claude tasks only, Linux only. Bash, MCP, gh, the network and files outside the repo still work (not supported yet: runs are refused)")
+	cmd.Flags().BoolVar(&readonly, "readonly", false, "run in the main checkout with every file in it, including .git, read-only; Claude tasks only, Linux only. Bash, MCP, gh, the network and files outside the repo still work")
 	// StringArray, not StringSlice: a folder name may contain a comma.
 	cmd.Flags().StringArrayVar(&writable, "writable", nil, "existing `folder` in the repo a --readonly task may write to, e.g. .beads; repeat for more. Not a file, a glob, .git or the repo root")
 	return cmd
@@ -228,11 +229,27 @@ func newTaskRunCmd(application *app.App) *cobra.Command {
 			if !ok {
 				return &ExitError{Code: 1, Err: fmt.Errorf("task %q does not exist", taskID)}
 			}
-			if err := runner.CheckReadonlySupported(&task); err != nil {
-				return &ExitError{Code: 1, Err: err}
+			if errs := config.ValidateTaskEntry(repoRoot, taskID, task, application.Backends.Names()); len(errs) > 0 {
+				return &ExitError{Code: 1, Err: fmt.Errorf("task %q is invalid; fix %s:\n%s", taskID, config.ProjectConfigPath(repoRoot), textout.FormatValidationErrors(errs))}
 			}
 			if task.Type == "bash" {
 				if err := runner.RunForeground(cmd.Context(), repoRoot, task.Type, task.Command, cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
+					var exitErr *exec.ExitError
+					if errors.As(err, &exitErr) {
+						return &ExitError{Code: exitErr.ExitCode()}
+					}
+					return &ExitError{Code: 1, Err: err}
+				}
+				return nil
+			}
+
+			if task.Readonly {
+				branch, err := runner.CheckReadonly(cmd.Context(), repoRoot, task.Writable)
+				if err != nil {
+					return &ExitError{Code: 1, Err: err}
+				}
+				prompt := runner.BuildPrompt(cfg.ID, "manual", "task-run", "manual:"+taskID, branch, task.Prompt)
+				if err := runner.RunReadonlyForeground(cmd.Context(), repoRoot, task.Writable, prompt, cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
 					var exitErr *exec.ExitError
 					if errors.As(err, &exitErr) {
 						return &ExitError{Code: exitErr.ExitCode()}

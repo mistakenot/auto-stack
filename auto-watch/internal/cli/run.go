@@ -97,6 +97,11 @@ type runJSON struct {
 	// AgentSessionID is the Session id the daemon launched the agent with;
 	// null for a run that launched no agent.
 	AgentSessionID *string `json:"agent_session_id"`
+	// Readonly and Writable are the TaskDef's values when the run was reserved.
+	// Both are null when that is not on record: the Event that holds them is
+	// missing or has been pruned.
+	Readonly *bool    `json:"readonly"`
+	Writable []string `json:"writable"`
 }
 
 func newRunCmd(application *app.App) *cobra.Command {
@@ -207,6 +212,13 @@ func newRunGetCmd() *cobra.Command {
 			}
 
 			projection := toRunJSON(&run)
+			meta, found, err := db.RunEventMetadata(cmd.Context(), id, "task_reserved")
+			if err != nil {
+				return &ExitError{Code: 1, Err: err}
+			}
+			if found {
+				projection.setReadonly(meta)
+			}
 			if textOutput {
 				writeRunGetText(cmd.OutOrStdout(), &projection)
 				return nil
@@ -297,6 +309,20 @@ func toRunJSON(run *model.RunRecord) runJSON {
 	return out
 }
 
+// setReadonly fills Readonly and Writable from the run's task_reserved Event,
+// which names them only for a readonly run.
+func (r *runJSON) setReadonly(meta map[string]any) {
+	readonly, _ := meta["readonly"].(bool)
+	r.Readonly = &readonly
+	r.Writable = []string{}
+	folders, _ := meta["writable"].([]any)
+	for _, folder := range folders {
+		if name, ok := folder.(string); ok {
+			r.Writable = append(r.Writable, name)
+		}
+	}
+}
+
 func writeRunListText(w interface{ Write([]byte) (int, error) }, rows []runListRow) {
 	fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", "ID", "STATE", "TASK", "TRIGGER", "PROJECT", "BACKEND", "REASON", "SESSION", "STARTED")
 	for i := range rows {
@@ -319,6 +345,10 @@ func writeRunListText(w interface{ Write([]byte) (int, error) }, rows []runListR
 }
 
 func writeRunGetText(w interface{ Write([]byte) (int, error) }, run *runJSON) {
+	readonly, writable := "null", "null"
+	if run.Readonly != nil {
+		readonly, writable = strconv.FormatBool(*run.Readonly), strings.Join(run.Writable, ", ")
+	}
 	fields := [][2]string{
 		{"id", strconv.FormatInt(run.ID, 10)},
 		{"project_id", run.ProjectID},
@@ -341,6 +371,8 @@ func writeRunGetText(w interface{ Write([]byte) (int, error) }, run *runJSON) {
 		{"output_path", run.OutputPath},
 		{"exit_path", run.ExitPath},
 		{"worktree_path", strOrNull(run.WorktreePath)},
+		{"readonly", readonly},
+		{"writable", writable},
 		{"error_message", run.ErrorMessage},
 		{"output_tail", run.OutputTail},
 	}

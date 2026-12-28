@@ -1,4 +1,4 @@
-.PHONY: build clean test test-race test-readonly-e2e test-readonly-systemd vet fmt lint dist vulncheck install alloy alloy-models \
+.PHONY: build clean test test-race test-readonly-e2e test-readonly-watch-e2e test-readonly-systemd vet fmt lint dist vulncheck install alloy alloy-models \
        install-hooks install-tools gen-stats check fmt-check stale-refs test-install test-curl-install \
        fixtures verify-fixtures ui-serve \
        fmt-staged lint-staged vulncheck-if-deps-changed secret-scan autodoc-fix skills-check turtle-check beads-sync pre-commit \
@@ -184,6 +184,12 @@ test-readonly-systemd: READONLY_TESTS := ^TestReadOnlySystemd
 test-readonly-e2e test-readonly-systemd:
 	cd auto-shared && go test -list '$(READONLY_TESTS)' ./backend/ | grep -q '^Test'
 	cd auto-shared && AUTOWATCH_E2E=1 go test -count=1 -v -run '$(READONLY_TESTS)' ./backend/
+
+# The same launcher as `auto watch` uses it: real tmux and kernel, stub claude.
+test-readonly-e2e: test-readonly-watch-e2e
+test-readonly-watch-e2e:
+	cd auto-watch && go test -list '^TestReadOnlyE2E' ./e2e/ | grep -q '^Test'
+	cd auto-watch && AUTOWATCH_E2E=1 go test -count=1 -v -run '^TestReadOnlyE2E' ./e2e/
 
 # --- Co-change snapshot fixtures ---
 

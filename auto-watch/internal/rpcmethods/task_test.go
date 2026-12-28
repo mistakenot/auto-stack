@@ -169,6 +169,28 @@ func TestTaskDispatch_StartFailureReturnsError(t *testing.T) {
 	}
 }
 
+// A hand-edited TaskDef that does not validate is refused before a run is
+// reserved: this one would otherwise run with write access in a worktree.
+func TestTaskDispatch_InvalidTaskDefIsRefused(t *testing.T) {
+	client, svc, reg, cleanup := setupWithService(t)
+	defer cleanup()
+	if err := watchconfig.SaveProjectConfig(reg.Projects[0].Path, model.ProjectConfig{
+		ID:    "test-project",
+		Tasks: map[string]model.TaskDef{"triage": {Type: "claude", Prompt: "/triage", Writable: []string{"docs"}}},
+	}); err != nil {
+		t.Fatalf("save project config: %v", err)
+	}
+
+	_, err := callTask(t, client, "task.dispatch", DispatchParams{ProjectID: "test-project", TaskID: "triage"})
+	if err == nil || !strings.Contains(err.Error(), "writable is only valid on a readonly task") {
+		t.Fatalf("task.dispatch error = %v, want the validation message", err)
+	}
+	runs, err := svc.Store.ListRunsFiltered(context.Background(), nil)
+	if err != nil || len(runs) != 0 {
+		t.Fatalf("runs = %+v (err %v), want none reserved", runs, err)
+	}
+}
+
 func TestTaskDispatch_UnknownProject(t *testing.T) {
 	client, _, _, cleanup := setupWithService(t)
 	defer cleanup()
