@@ -88,14 +88,11 @@ func newStartCmd(application *app.App) *cobra.Command {
 			// what keeps a missing tmux or one bad Project from crash-looping the
 			// daemon under Restart=always.
 			checks, fatalFailed := doctor.Preflight(cmd.Context(), application.CWD, application.Backends.Names())
-			for _, check := range checks {
-				if check.Status == "ok" {
+			for i := range checks {
+				if checks[i].Status == "ok" {
 					continue
 				}
-				fmt.Fprintf(cmd.ErrOrStderr(), "%s: %s - %s\n", check.Name, check.Status, check.Message)
-				if check.Remediation != "" {
-					fmt.Fprintf(cmd.ErrOrStderr(), "  remediation: %s\n", check.Remediation)
-				}
+				writeDoctorCheck(cmd.ErrOrStderr(), &checks[i])
 			}
 			if fatalFailed {
 				return &ExitError{Code: 1, Err: errors.New("fatal preflight check failed; cannot start daemon")}
@@ -307,11 +304,8 @@ func newDoctorCmd(application *app.App) *cobra.Command {
 					return &ExitError{Code: 1, Err: err}
 				}
 			} else {
-				for _, check := range report.Checks {
-					fmt.Fprintf(cmd.OutOrStdout(), "%s: %s - %s\n", check.Name, check.Status, check.Message)
-					if check.Remediation != "" {
-						fmt.Fprintf(cmd.OutOrStdout(), "  remediation: %s\n", check.Remediation)
-					}
+				for i := range report.Checks {
+					writeDoctorCheck(cmd.OutOrStdout(), &report.Checks[i])
 				}
 				writeDoctorStats(cmd.OutOrStdout(), &report.Stats)
 			}
@@ -352,6 +346,22 @@ func runInvariants(cmd *cobra.Command, application *app.App) error {
 		return &ExitError{Code: 1}
 	}
 	return nil
+}
+
+// writeDoctorCheck prints one check as text: its status line, then, indented,
+// every error or detail behind it and the remediation.
+func writeDoctorCheck(w io.Writer, check *model.DoctorCheck) {
+	indent := func(text string) string { return strings.ReplaceAll(text, "\n", "\n    ") }
+	fmt.Fprintf(w, "%s: %s - %s\n", check.Name, check.Status, check.Message)
+	for i := range check.Errors {
+		fmt.Fprintf(w, "  error: %s\n", indent(textout.FormatValidationErrors(check.Errors[i:i+1])))
+	}
+	if check.Details != "" {
+		fmt.Fprintf(w, "  details: %s\n", indent(check.Details))
+	}
+	if check.Remediation != "" {
+		fmt.Fprintf(w, "  remediation: %s\n", check.Remediation)
+	}
 }
 
 // writeDoctorStats prints the doctor's ops stats as a short text block. A stat
@@ -594,7 +604,8 @@ func newHealthCmd(application *app.App) *cobra.Command {
 				}
 			} else {
 				fmt.Fprintf(cmd.OutOrStdout(), "status: %s\n", status)
-				for _, issue := range issues {
+				for i := range issues {
+					issue := &issues[i]
 					fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\n", issue.Type, issue.ProjectID, issue.TaskID, issue.Message)
 				}
 			}
@@ -739,6 +750,8 @@ func collectHealth(ctx context.Context, db *store.Store, now func() time.Time) (
 	// systemctl may still report active, so health is the source of truth.
 	issues = append(issues, heartbeatIssues(current)...)
 
+	issues = append(issues, triggerWithoutTasksIssues()...)
+
 	// low_disk: a full disk is a past crash-loop cause (2026-10-23). Report the
 	// free bytes on the filesystem holding ~/.auto/watch when under 1 GiB.
 	if watchDir, wdErr := config.WatchDir(); wdErr == nil {
@@ -825,6 +838,39 @@ func heartbeatIssues(now time.Time) []model.HealthIssue {
 		return nil
 	}
 	return []model.HealthIssue{{Type: "stale_heartbeat", Severity: "warn", Message: state.Message}}
+}
+
+// triggerWithoutTasksIssues reports each Trigger that lists no TaskDefs, in
+// every usable registered Project. A registry or project config that cannot be
+// read is skipped: `auto watch doctor` reports those.
+func triggerWithoutTasksIssues() []model.HealthIssue {
+	path, err := config.ProjectsPath()
+	if err != nil {
+		return nil
+	}
+	registry, err := config.LoadGlobalConfig(path)
+	if err != nil {
+		return nil
+	}
+	usable, _ := config.UsableGlobalConfig(registry)
+	var issues []model.HealthIssue
+	for i := range usable.Projects {
+		project := &usable.Projects[i]
+		cfg, err := config.LoadProjectConfig(project.Path)
+		if err != nil {
+			continue
+		}
+		for _, triggerID := range config.TriggersWithoutTasks(cfg) {
+			issues = append(issues, model.HealthIssue{
+				Type:      "trigger_without_tasks",
+				Severity:  "warn",
+				Message:   fmt.Sprintf("trigger %s lists no tasks, so it does nothing; link one (run inside %s): %s", triggerID, project.Path, addTaskCommand(triggerID)),
+				ProjectID: project.ID,
+				TriggerID: triggerID,
+			})
+		}
+	}
+	return issues
 }
 
 func writePIDMetadata() error {

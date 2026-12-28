@@ -1,8 +1,12 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -316,7 +320,7 @@ func checkProjectConfig(repoRoot string, backends []string) model.DoctorCheck {
 			Status:      "fail",
 			Message:     "failed to load project config",
 			Remediation: "fix .auto/watch/project.json or rerun auto watch init",
-			Details:     err.Error(),
+			Details:     err.Error() + decodeErrorLine(path, err),
 		}
 	}
 	if errs := config.ValidateProjectConfig(repoRoot, cfg, backends); len(errs) > 0 {
@@ -325,10 +329,45 @@ func checkProjectConfig(repoRoot string, backends []string) model.DoctorCheck {
 			Status:      "fail",
 			Message:     "project config failed validation",
 			Remediation: "fix .auto/watch/project.json",
-			Details:     errs[0].Message,
+			Errors:      errs,
+		}
+	}
+	if empty := config.TriggersWithoutTasks(cfg); len(empty) > 0 {
+		return model.DoctorCheck{
+			Name:        "project_config",
+			Status:      "warn",
+			Message:     "triggers with no tasks do nothing: " + strings.Join(empty, ", "),
+			Remediation: "link a task with auto watch trigger add-task --trigger <trigger-id> --task <task-id>, or remove the trigger with auto watch trigger remove --id <trigger-id>",
 		}
 	}
 	return model.DoctorCheck{Name: "project_config", Status: "ok", Message: path}
+}
+
+// decodeErrorLine returns " (line N)" for the place in the JSON file at path
+// that err, a decode error, points to. It is empty when err carries no
+// position: an unknown field, which its message names, or a read error.
+func decodeErrorLine(path string, err error) string {
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		return ""
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	var offset int64
+	switch {
+	case errors.As(err, &syntaxErr):
+		offset = syntaxErr.Offset
+	case errors.As(err, &typeErr):
+		offset = typeErr.Offset
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		data = bytes.TrimRight(data, " \t\r\n")
+		offset = int64(len(data))
+	default:
+		return ""
+	}
+	// The offset counts the bytes read, so the last of them is the bad one.
+	before := data[:max(0, min(offset-1, int64(len(data))))]
+	return fmt.Sprintf(" (line %d)", bytes.Count(before, []byte("\n"))+1)
 }
 
 func versionAtLeast(version string, wantMajor, wantMinor int) bool {

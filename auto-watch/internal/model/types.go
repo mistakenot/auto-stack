@@ -148,6 +148,9 @@ type DoctorCheck struct {
 	Message     string `json:"message"`
 	Remediation string `json:"remediation,omitempty"`
 	Details     string `json:"details,omitempty"`
+	// Errors lists every validation error behind a failing check, when the
+	// check validates a config file.
+	Errors []ValidationError `json:"errors,omitempty"`
 }
 
 type HealthIssue struct {
@@ -155,6 +158,7 @@ type HealthIssue struct {
 	Severity    string `json:"severity"`
 	Message     string `json:"message"`
 	ProjectID   string `json:"project_id,omitempty"`
+	TriggerID   string `json:"trigger_id,omitempty"`
 	TaskID      string `json:"task_id,omitempty"`
 	ResourceKey string `json:"resource_key,omitempty"`
 	RunID       int64  `json:"run_id,omitempty"`

@@ -65,7 +65,7 @@ func validateReadonly(repoRoot, path string, def *model.TaskDef) []model.Validat
 
 // checkWritable returns what is wrong with one writable folder and how to fix
 // it, or "" when it is acceptable. The message names the folder because the
-// daemon and doctor show the message without the value.
+// daemon and task create show the message without the value.
 func checkWritable(repoRoot, folder string) string {
 	const example = "a folder relative to the repo root, e.g. .beads"
 	if strings.TrimSpace(folder) == "" {

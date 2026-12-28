@@ -52,6 +52,8 @@ Task options:
 
 Before a project config uses ` + "`" + `readonly` + "`" + ` or ` + "`" + `writable` + "`" + `, upgrade and restart every daemon that serves the project: an older one rejects the whole config on the unknown field and skips the project, including its other triggers.
 
+` + "`" + `trigger create` + "`" + ` on an existing id replaces its schedule and options but keeps its linked tasks. A trigger with no tasks does nothing; ` + "`" + `doctor` + "`" + ` and ` + "`" + `health` + "`" + ` warn about it.
+
 Cron expressions are 5-field (minute hour dom month dow), evaluated in the host's local timezone.
 
 ## File-created trigger — react when new files appear

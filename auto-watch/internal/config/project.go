@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	sharedconfig "github.com/mistakenot/auto-shared/config"
@@ -41,6 +42,20 @@ func SaveProjectConfig(repoRoot string, cfg model.ProjectConfig) error {
 		cfg.Triggers = map[string]model.TriggerDef{}
 	}
 	return sharedconfig.WriteJSONFile(ProjectConfigPath(repoRoot), cfg)
+}
+
+// TriggersWithoutTasks returns the sorted ids of the Triggers that list no
+// TaskDefs. Such a Trigger is valid (a new one starts that way) but does
+// nothing when it fires.
+func TriggersWithoutTasks(cfg model.ProjectConfig) []string {
+	ids := []string{}
+	for id, trigger := range cfg.Triggers {
+		if len(trigger.Tasks) == 0 {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 func EnsureProjectConfig(repoRoot, projectID string) (model.ProjectConfig, bool, error) {

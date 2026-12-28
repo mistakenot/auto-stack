@@ -1,4 +1,4 @@
-.PHONY: build clean test test-race vet fmt lint dist vulncheck install alloy alloy-models \
+.PHONY: build clean test test-race test-readonly-e2e test-readonly-systemd vet fmt lint dist vulncheck install alloy alloy-models \
        install-hooks install-tools gen-stats check fmt-check stale-refs test-install test-curl-install \
        fixtures verify-fixtures ui-serve \
        fmt-staged lint-staged vulncheck-if-deps-changed secret-scan autodoc-fix skills-check turtle-check beads-sync pre-commit \
@@ -175,6 +175,15 @@ test-race:
 		(cd "$$d" && CGO_ENABLED=1 go test -race ./...) || exit 1; \
 	done
 	@echo "All race-projects passed -race"
+
+# Read-only launcher against the real kernel and tmux, then against a real
+# `systemctl --user`. No Claude. With AUTOWATCH_E2E=1 a missing prerequisite
+# fails; the -list check fails if the pattern stops matching any test.
+test-readonly-e2e: READONLY_TESTS := ^TestReadOnlyE2E
+test-readonly-systemd: READONLY_TESTS := ^TestReadOnlySystemd
+test-readonly-e2e test-readonly-systemd:
+	cd auto-shared && go test -list '$(READONLY_TESTS)' ./backend/ | grep -q '^Test'
+	cd auto-shared && AUTOWATCH_E2E=1 go test -count=1 -v -run '$(READONLY_TESTS)' ./backend/
 
 # --- Co-change snapshot fixtures ---
 
