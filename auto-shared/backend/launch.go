@@ -44,16 +44,16 @@ func WriteLaunchScript(spec *LaunchSpec) (string, error) {
 	if strings.TrimSpace(spec.Command) == "" {
 		return "", errors.New("launch command is empty")
 	}
-	// %q-quote the paths; the command is injected literally (the caller owns
+	// Single-quote the paths, so bash expands nothing in them; the command is injected literally (the caller owns
 	// it). The exit code is written to a .tmp sibling then renamed over
 	// EXIT_FILE, which is atomic within a directory.
 	body := fmt.Sprintf(`#!/usr/bin/env bash
 set -u
 
-RUN_DIR=%[1]q
-WORK_DIR=%[2]q
-OUTPUT_FILE=%[3]q
-EXIT_FILE=%[4]q
+RUN_DIR=%[1]s
+WORK_DIR=%[2]s
+OUTPUT_FILE=%[3]s
+EXIT_FILE=%[4]s
 
 exec > >(tee -a "$OUTPUT_FILE") 2>&1
 cd "$WORK_DIR" || exit 97
@@ -62,7 +62,7 @@ cd "$WORK_DIR" || exit 97
 code=$?
 printf '%%s\n' "$code" > "$EXIT_FILE.tmp" && mv "$EXIT_FILE.tmp" "$EXIT_FILE"
 exit "$code"
-`, spec.RunDir, spec.WorkDir, spec.OutputPath, spec.ExitPath, spec.Command)
+`, shellQuote(spec.RunDir), shellQuote(spec.WorkDir), shellQuote(spec.OutputPath), shellQuote(spec.ExitPath), spec.Command)
 
 	path := filepath.Join(spec.RunDir, "launch.sh")
 	if err := os.WriteFile(path, []byte(body), 0o755); err != nil { //nolint:gosec // launch script must be executable

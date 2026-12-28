@@ -2,6 +2,7 @@ package backend
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -135,5 +136,29 @@ func TestSessionAbsent(t *testing.T) {
 		if sessionAbsent(msg) {
 			t.Errorf("sessionAbsent(%q) = true, want false", msg)
 		}
+	}
+}
+
+// A path is data: bash must not expand a $ or a backquote in it.
+func TestWriteLaunchScriptQuotesPaths(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "it's a $dir `id`")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path, err := WriteLaunchScript(&LaunchSpec{
+		RunDir:     dir,
+		WorkDir:    dir,
+		Command:    `[ "$PWD" = "$RUN_DIR" ]`,
+		OutputPath: filepath.Join(dir, "output.log"),
+		ExitPath:   filepath.Join(dir, ExitCodeFile),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("bash", path).CombinedOutput(); err != nil {
+		t.Fatalf("launch: %v: %s", err, out)
+	}
+	if code, exited, err := ReadExit(dir); err != nil || !exited || code == nil || *code != 0 {
+		t.Fatalf("ReadExit = %v, %t, %v; want 0", code, exited, err)
 	}
 }
