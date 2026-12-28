@@ -149,6 +149,7 @@ type HealthIssue struct {
 	Severity    string `json:"severity"`
 	Message     string `json:"message"`
 	ProjectID   string `json:"project_id,omitempty"`
+	TriggerID   string `json:"trigger_id,omitempty"`
 	TaskID      string `json:"task_id,omitempty"`
 	ResourceKey string `json:"resource_key,omitempty"`
 	RunID       int64  `json:"run_id,omitempty"`

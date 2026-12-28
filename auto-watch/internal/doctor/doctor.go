@@ -328,6 +328,14 @@ func checkProjectConfig(repoRoot string, backends []string) model.DoctorCheck {
 			Details:     errs[0].Message,
 		}
 	}
+	if empty := config.TriggersWithoutTasks(cfg); len(empty) > 0 {
+		return model.DoctorCheck{
+			Name:        "project_config",
+			Status:      "warn",
+			Message:     "triggers with no tasks do nothing: " + strings.Join(empty, ", "),
+			Remediation: "link a task with auto watch trigger add-task --trigger <trigger-id> --task <task-id>, or remove the trigger with auto watch trigger remove --id <trigger-id>",
+		}
+	}
 	return model.DoctorCheck{Name: "project_config", Status: "ok", Message: path}
 }
 

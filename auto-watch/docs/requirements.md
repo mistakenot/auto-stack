@@ -1,5 +1,5 @@
 ---
-hash: "74a3a618"
+hash: "b0d340e7"
 id: "50e72364"
 read_when: "planning autowatch CLI surface and task scheduling behavior"
 summary: "V1 requirements for autowatch — a cron-driven daemon that monitors repositories and launches bash or Claude Code tasks in response."
@@ -261,7 +261,7 @@ Flags:
 - `--glob <pattern>` — glob pattern relative to project root (required for file_created triggers)
 - `--only-if-branch-changed <branch>` — only fire if the branch has new commits since last run (cron triggers only)
 
-Overwrites if the trigger ID already exists (resets task list).
+If the trigger ID already exists, replaces its type, schedule or glob, and branch guard, and keeps its task list. The output names the linked tasks, or prints the `add-task` command when there are none.
 
 ### `autowatch trigger add-task`
 
@@ -302,7 +302,7 @@ Starts the watch daemon, blocks.
 
 ### `autowatch doctor`
 
-Check prerequisites and configuration health. Reports structured results.
+Check prerequisites and configuration health. Reports structured results. Warns about triggers with no tasks.
 
 ### `autowatch logs`
 
@@ -323,6 +323,7 @@ Quick check for smells:
 - Tasks taking too long
 - Overlapping task attempts
 - Tasks that failed or had many tool errors
+- Triggers with no tasks, in any registered project
 
 ### `autowatch status`
 

@@ -594,7 +594,8 @@ func newHealthCmd(application *app.App) *cobra.Command {
 				}
 			} else {
 				fmt.Fprintf(cmd.OutOrStdout(), "status: %s\n", status)
-				for _, issue := range issues {
+				for i := range issues {
+					issue := &issues[i]
 					fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\n", issue.Type, issue.ProjectID, issue.TaskID, issue.Message)
 				}
 			}
@@ -739,6 +740,8 @@ func collectHealth(ctx context.Context, db *store.Store, now func() time.Time) (
 	// systemctl may still report active, so health is the source of truth.
 	issues = append(issues, heartbeatIssues(current)...)
 
+	issues = append(issues, triggerWithoutTasksIssues()...)
+
 	// low_disk: a full disk is a past crash-loop cause (2026-10-23). Report the
 	// free bytes on the filesystem holding ~/.auto/watch when under 1 GiB.
 	if watchDir, wdErr := config.WatchDir(); wdErr == nil {
@@ -825,6 +828,39 @@ func heartbeatIssues(now time.Time) []model.HealthIssue {
 		return nil
 	}
 	return []model.HealthIssue{{Type: "stale_heartbeat", Severity: "warn", Message: state.Message}}
+}
+
+// triggerWithoutTasksIssues reports each Trigger that lists no TaskDefs, in
+// every usable registered Project. A registry or project config that cannot be
+// read is skipped: `auto watch doctor` reports those.
+func triggerWithoutTasksIssues() []model.HealthIssue {
+	path, err := config.ProjectsPath()
+	if err != nil {
+		return nil
+	}
+	registry, err := config.LoadGlobalConfig(path)
+	if err != nil {
+		return nil
+	}
+	usable, _ := config.UsableGlobalConfig(registry)
+	var issues []model.HealthIssue
+	for i := range usable.Projects {
+		project := &usable.Projects[i]
+		cfg, err := config.LoadProjectConfig(project.Path)
+		if err != nil {
+			continue
+		}
+		for _, triggerID := range config.TriggersWithoutTasks(cfg) {
+			issues = append(issues, model.HealthIssue{
+				Type:      "trigger_without_tasks",
+				Severity:  "warn",
+				Message:   fmt.Sprintf("trigger %s lists no tasks, so it does nothing; link one (run inside %s): %s", triggerID, project.Path, addTaskCommand(triggerID)),
+				ProjectID: project.ID,
+				TriggerID: triggerID,
+			})
+		}
+	}
+	return issues
 }
 
 func writePIDMetadata() error {
