@@ -1235,7 +1235,7 @@ func (s *Service) tickProject(ctx context.Context, now time.Time, project *model
 	sort.Strings(taskIDs)
 	for _, taskID := range taskIDs {
 		task := projectCfg.Tasks[taskID]
-		if errs := config.ValidateTaskEntry(taskID, task, s.Backends.Names()); len(errs) > 0 {
+		if errs := config.ValidateTaskEntry(project.Path, taskID, task, s.Backends.Names()); len(errs) > 0 {
 			if err := s.logValidationErrors(ctx, now, projectID, "", "", "config_warning", errs); err != nil {
 				return err
 			}
@@ -1243,7 +1243,7 @@ func (s *Service) tickProject(ctx context.Context, now time.Time, project *model
 		}
 		validTasks[taskID] = task
 	}
-	if errs := config.ValidateProjectConfig(model.ProjectConfig{ID: projectID, Tasks: validTasks, Triggers: map[string]model.TriggerDef{}}, s.Backends.Names()); len(errs) > 0 {
+	if errs := config.ValidateProjectConfig(project.Path, model.ProjectConfig{ID: projectID, Tasks: validTasks, Triggers: map[string]model.TriggerDef{}}, s.Backends.Names()); len(errs) > 0 {
 		return &configError{fmt.Errorf("project id is invalid: %s", errs[0].Message)}
 	}
 
@@ -1754,6 +1754,9 @@ func (s *Service) startWorker(ctx context.Context, runID int64, task model.TaskD
 	run, err := s.Store.GetRun(ctx, runID)
 	if err != nil {
 		return err
+	}
+	if err := runner.CheckReadonlySupported(&task); err != nil {
+		return s.failRun(ctx, &run, "", err)
 	}
 	runsDir, err := config.RunsDir()
 	if err != nil {

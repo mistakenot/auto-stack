@@ -42,13 +42,25 @@ func newTaskCreateCmd(application *app.App) *cobra.Command {
 	var claudePrompt string
 	var timeout string
 	var backendName string
+	var readonly bool
+	var writable []string
 	cmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create or update a task definition",
 		Long: `Create or update a task definition (TaskDef) in the project config.
 
-An existing task with the same id is replaced whole: a --timeout or --backend
-that is not repeated is cleared back to its default.`,
+An existing task with the same id is replaced whole: a --timeout, --backend,
+--readonly or --writable that is not repeated is cleared back to its default.
+
+By default a --claude task gets its own git worktree. With --readonly it runs
+in the main checkout and cannot change it, except in --writable folders.
+Readonly tasks can be saved but not run yet: the daemon and task run refuse
+them. An auto older than this one rejects a project config that uses readonly
+and skips the whole project, so upgrade and restart every daemon first.`,
+		Example: `  # Reads the repo, never changes it
+  auto watch task create --id triage-prs --claude "/triage-prs" --readonly --timeout 30m
+  # Same, and may file beads
+  auto watch task create --id audit-docs --claude "/audit-docs" --readonly --writable .beads`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			taskID := config.NormalizeID(id)
 			if taskID == "" {
@@ -71,14 +83,20 @@ that is not repeated is cleared back to its default.`,
 			}
 			task.Timeout = strings.TrimSpace(timeout)
 			task.Backend = strings.ToLower(strings.TrimSpace(backendName))
-			// Fail fast on the two optional flags with an error that names the
+			task.Readonly = readonly
+			for _, folder := range writable {
+				task.Writable = append(task.Writable, config.NormalizeWritable(folder))
+			}
+			// Fail fast on the optional flags with an error that names the
 			// flag, using the same validation the config fields get.
-			for _, vErr := range config.ValidateTaskEntry(taskID, task, application.Backends.Names()) {
+			for _, vErr := range config.ValidateTaskEntry(repoRoot, taskID, task, application.Backends.Names()) {
 				switch vErr.Field {
 				case "timeout":
 					return &ExitError{Code: 1, Err: fmt.Errorf("invalid --timeout %q: %s", task.Timeout, vErr.Message)}
 				case "backend":
 					return &ExitError{Code: 1, Err: fmt.Errorf("invalid --backend %q: %s", task.Backend, vErr.Message)}
+				case "readonly", "writable":
+					return &ExitError{Code: 1, Err: fmt.Errorf("invalid --%s: %s", vErr.Field, vErr.Message)}
 				}
 			}
 			cfg.Tasks[taskID] = task
@@ -94,6 +112,9 @@ that is not repeated is cleared back to its default.`,
 	cmd.Flags().StringVar(&claudePrompt, "claude", "", "Claude prompt to run")
 	cmd.Flags().StringVar(&timeout, "timeout", "", "run timeout as a Go duration, e.g. 30m or 2h (default 2h)")
 	cmd.Flags().StringVar(&backendName, "backend", "", "execution backend to run on (default tmux)")
+	cmd.Flags().BoolVar(&readonly, "readonly", false, "run in the main checkout with every file in it, including .git, read-only; Claude tasks only, Linux only. Bash, MCP, gh, the network and files outside the repo still work (not supported yet: runs are refused)")
+	// StringArray, not StringSlice: a folder name may contain a comma.
+	cmd.Flags().StringArrayVar(&writable, "writable", nil, "existing `folder` in the repo a --readonly task may write to, e.g. .beads; repeat for more. Not a file, a glob, .git or the repo root")
 	return cmd
 }
 
@@ -103,7 +124,7 @@ func newTaskListCmd(application *app.App) *cobra.Command {
 		Use:   "list",
 		Short: "List task definitions",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, cfg, err := requireProjectConfig(application.CWD)
+			repoRoot, cfg, err := requireProjectConfig(application.CWD)
 			if err != nil {
 				return err
 			}
@@ -116,7 +137,10 @@ func newTaskListCmd(application *app.App) *cobra.Command {
 				// means the default (the tmux Backend, a 2h timeout).
 				Backend string `json:"backend"`
 				Timeout string `json:"timeout"`
-				Preview string `json:"preview"`
+				// Readonly and Writable are always present; Writable is [] when unset.
+				Readonly bool     `json:"readonly"`
+				Writable []string `json:"writable"`
+				Preview  string   `json:"preview"`
 				// The TaskDef's stored failure streak; all zero when it is healthy.
 				taskFailureView
 			}
@@ -130,11 +154,11 @@ func newTaskListCmd(application *app.App) *cobra.Command {
 			failures := loadTaskFailureViews(cmd.Context(), cmd.ErrOrStderr(), cfg.ID)
 			for _, id := range ids {
 				task := cfg.Tasks[id]
-				if validationErrs := config.ValidateTaskEntry(id, task, application.Backends.Names()); len(validationErrs) > 0 {
+				if validationErrs := config.ValidateTaskEntry(repoRoot, id, task, application.Backends.Names()); len(validationErrs) > 0 {
 					errs = append(errs, validationErrs...)
 					continue
 				}
-				row := taskRow{ID: id, Type: task.Type, Backend: strings.TrimSpace(task.Backend), Timeout: strings.TrimSpace(task.Timeout)}
+				row := taskRow{ID: id, Type: task.Type, Backend: strings.TrimSpace(task.Backend), Timeout: strings.TrimSpace(task.Timeout), Readonly: task.Readonly, Writable: append([]string{}, task.Writable...)}
 				row.taskFailureView = failures[id]
 				if task.Type == "bash" {
 					row.Command = task.Command
@@ -153,7 +177,7 @@ func newTaskListCmd(application *app.App) *cobra.Command {
 			} else {
 				for i := range rows {
 					row := &rows[i]
-					fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\t%s\t%s\n", row.ID, row.Type, dashIfEmpty(row.Backend), dashIfEmpty(row.Timeout), row.statusText(), row.Preview)
+					fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.ID, row.Type, dashIfEmpty(row.Backend), dashIfEmpty(row.Timeout), row.statusText(), readonlyText(row.Readonly, row.Writable), row.Preview)
 				}
 				writeValidationErrors(cmd.ErrOrStderr(), errs)
 			}
@@ -176,6 +200,19 @@ func dashIfEmpty(value string) string {
 	return value
 }
 
+// readonlyText renders a TaskDef's readonly and writable fields as one text
+// column of `task list`: "-", "readonly" or "readonly,writable=.beads".
+func readonlyText(readonly bool, writable []string) string {
+	if !readonly {
+		return "-"
+	}
+	parts := []string{"readonly"}
+	for _, folder := range writable {
+		parts = append(parts, "writable="+folder)
+	}
+	return strings.Join(parts, ",")
+}
+
 func newTaskRunCmd(application *app.App) *cobra.Command {
 	var id string
 	cmd := &cobra.Command{
@@ -190,6 +227,9 @@ func newTaskRunCmd(application *app.App) *cobra.Command {
 			task, ok := cfg.Tasks[taskID]
 			if !ok {
 				return &ExitError{Code: 1, Err: fmt.Errorf("task %q does not exist", taskID)}
+			}
+			if err := runner.CheckReadonlySupported(&task); err != nil {
+				return &ExitError{Code: 1, Err: err}
 			}
 			if task.Type == "bash" {
 				if err := runner.RunForeground(cmd.Context(), repoRoot, task.Type, task.Command, cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {

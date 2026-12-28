@@ -48,6 +48,9 @@ Task options:
 - ` + "`" + `--timeout` + "`" + ` — a Go duration (e.g. ` + "`" + `30m` + "`" + `, ` + "`" + `2h` + "`" + `) bounding each run; a run past it is stopped and failed with reason ` + "`" + `timed_out` + "`" + `. Default 2h.
 - ` + "`" + `--backend` + "`" + ` — the execution backend the run starts on. Default is ` + "`" + `tmux` + "`" + `; ` + "`" + `herdr` + "`" + ` (needs herdr 0.9.0 or newer running on this Host) opens each run in a herdr Space or tab.
 - ` + "`" + `task create` + "`" + ` replaces the whole task: re-creating it without a flag resets that option to its default.
+- ` + "`" + `--readonly` + "`" + ` — claude tasks only: run in the main checkout with every file in it, including ` + "`" + `.git` + "`" + `, read-only, instead of in a worktree. Add ` + "`" + `--writable <folder>` + "`" + ` (repeatable) for each folder it may still write to, e.g. ` + "`" + `.beads` + "`" + `. **Not supported yet:** the task can be saved, but the daemon and ` + "`" + `task run` + "`" + ` refuse to run it.
+
+Before a project config uses ` + "`" + `readonly` + "`" + ` or ` + "`" + `writable` + "`" + `, upgrade and restart every daemon that serves the project: an older one rejects the whole config on the unknown field and skips the project, including its other triggers.
 
 Cron expressions are 5-field (minute hour dom month dow), evaluated in the host's local timezone.
 

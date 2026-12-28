@@ -30,7 +30,7 @@ func TestValidateProjectConfig(t *testing.T) {
 		},
 	}
 
-	errs := config.ValidateProjectConfig(cfg, []string{"tmux"})
+	errs := config.ValidateProjectConfig(t.TempDir(), cfg, []string{"tmux"})
 	if len(errs) != 3 {
 		t.Fatalf("expected 3 validation errors, got %d: %#v", len(errs), errs)
 	}
@@ -40,7 +40,7 @@ func TestValidateTaskEntryBackendAndTimeout(t *testing.T) {
 	backends := []string{"tmux"}
 
 	t.Run("unknown backend", func(t *testing.T) {
-		errs := config.ValidateTaskEntry("run-etl", model.TaskDef{
+		errs := config.ValidateTaskEntry(t.TempDir(), "run-etl", model.TaskDef{
 			Type: "bash", Command: "echo ok", Backend: "herdr",
 		}, backends)
 		var found *model.ValidationError
@@ -61,7 +61,7 @@ func TestValidateTaskEntryBackendAndTimeout(t *testing.T) {
 	})
 
 	t.Run("empty backend is valid (default)", func(t *testing.T) {
-		errs := config.ValidateTaskEntry("run-etl", model.TaskDef{
+		errs := config.ValidateTaskEntry(t.TempDir(), "run-etl", model.TaskDef{
 			Type: "bash", Command: "echo ok",
 		}, backends)
 		for i := range errs {
@@ -72,7 +72,7 @@ func TestValidateTaskEntryBackendAndTimeout(t *testing.T) {
 	})
 
 	t.Run("registered backend is valid", func(t *testing.T) {
-		errs := config.ValidateTaskEntry("run-etl", model.TaskDef{
+		errs := config.ValidateTaskEntry(t.TempDir(), "run-etl", model.TaskDef{
 			Type: "bash", Command: "echo ok", Backend: "tmux",
 		}, backends)
 		for i := range errs {
@@ -84,7 +84,7 @@ func TestValidateTaskEntryBackendAndTimeout(t *testing.T) {
 
 	for _, bad := range []string{"abc", "0s", "-5m"} {
 		t.Run("invalid timeout "+bad, func(t *testing.T) {
-			errs := config.ValidateTaskEntry("run-etl", model.TaskDef{
+			errs := config.ValidateTaskEntry(t.TempDir(), "run-etl", model.TaskDef{
 				Type: "bash", Command: "echo ok", Timeout: bad,
 			}, backends)
 			found := false
@@ -103,7 +103,7 @@ func TestValidateTaskEntryBackendAndTimeout(t *testing.T) {
 	}
 
 	t.Run("valid timeout", func(t *testing.T) {
-		errs := config.ValidateTaskEntry("run-etl", model.TaskDef{
+		errs := config.ValidateTaskEntry(t.TempDir(), "run-etl", model.TaskDef{
 			Type: "bash", Command: "echo ok", Timeout: "30m",
 		}, backends)
 		for i := range errs {

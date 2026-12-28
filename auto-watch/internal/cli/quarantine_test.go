@@ -121,9 +121,9 @@ func TestTaskListShowsFailureStreakAndQuarantine(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("task list failed: %s", stderr)
 	}
-	want := "broken\tbash\t-\t-\tquarantined(2)\texit 1\n" +
-		"flaky\tbash\t-\t-\tfailing(3)\texit 1\n" +
-		"healthy\tbash\t-\t-\t-\texit 1\n"
+	want := "broken\tbash\t-\t-\tquarantined(2)\t-\texit 1\n" +
+		"flaky\tbash\t-\t-\tfailing(3)\t-\texit 1\n" +
+		"healthy\tbash\t-\t-\t-\t-\texit 1\n"
 	if stdout != want {
 		t.Fatalf("task list text = %q, want %q", stdout, want)
 	}

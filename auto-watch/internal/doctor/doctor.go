@@ -319,7 +319,7 @@ func checkProjectConfig(repoRoot string, backends []string) model.DoctorCheck {
 			Details:     err.Error(),
 		}
 	}
-	if errs := config.ValidateProjectConfig(cfg, backends); len(errs) > 0 {
+	if errs := config.ValidateProjectConfig(repoRoot, cfg, backends); len(errs) > 0 {
 		return model.DoctorCheck{
 			Name:        "project_config",
 			Status:      "fail",
