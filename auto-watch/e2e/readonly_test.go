@@ -26,6 +26,7 @@ func newReadonlyRun(t *testing.T, mode string) *stubRun {
 	if probe := backend.ProbeReadOnly(t.Context()); !probe.Available {
 		t.Fatalf("AUTOWATCH_E2E=1 but the launcher cannot run here: %s\n%s", probe.Reason, probe.Remediation)
 	}
+	stubIdleHerdr(r.env)
 	r.env.CommitFile(r.repo, "docs/reports/README.md", "reports\n", "add reports")
 	r.cli("task", "create", "--id", "tidy-docs", "--claude", stubTaskPrompt, "--readonly", "--writable", "docs/reports")
 	return r

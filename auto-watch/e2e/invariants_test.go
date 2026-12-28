@@ -77,6 +77,14 @@ func wantViolation(t *testing.T, step string, report invariantReport, code int, 
 	}
 }
 
+// stubIdleHerdr puts a herdr on PATH that answers as the real one does with no
+// server running. The orphan session check lists every registered Backend, so
+// without this its result depends on whether the Host has herdr installed.
+func stubIdleHerdr(env *testutil.Env) {
+	env.WriteExecutable("herdr", "#!/bin/sh\n"+
+		`echo '{"error":{"code":"server_not_running","message":"no server"},"id":"stub"}' >&2`+"\nexit 1\n")
+}
+
 func wantClean(t *testing.T, step string, report invariantReport, code int) {
 	t.Helper()
 	if code != 0 || report.Status != "ok" || len(report.Violations) != 0 {
@@ -97,6 +105,7 @@ func TestDoctorInvariantsAgainstLiveDaemon(t *testing.T) {
 		t.Skip("tmux not installed")
 	}
 	env := testutil.NewEnv(t)
+	stubIdleHerdr(env)
 	env.PrivateTmux()
 	env.WriteExecutable("claude", "#!/usr/bin/env bash\nexit 0\n")
 	repo := env.NewRepo("demo")
