@@ -31,6 +31,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv(fakeHerdrEnv) == "1" {
 		os.Exit(fakeHerdrMain(os.Args[1:]))
 	}
+	if os.Getenv(daemonHelperEnv) == "1" { // see readonly_e2e_test.go
+		os.Exit(readOnlyDaemonMain(os.Getenv(daemonHelperDirEnv)))
+	}
 	os.Exit(m.Run())
 }
 
