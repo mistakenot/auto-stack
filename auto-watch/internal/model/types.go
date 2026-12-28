@@ -142,6 +142,9 @@ type DoctorCheck struct {
 	Message     string `json:"message"`
 	Remediation string `json:"remediation,omitempty"`
 	Details     string `json:"details,omitempty"`
+	// Errors lists every validation error behind a failing check, when the
+	// check validates a config file.
+	Errors []ValidationError `json:"errors,omitempty"`
 }
 
 type HealthIssue struct {

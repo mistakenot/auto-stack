@@ -1,5 +1,5 @@
 ---
-hash: "b0d340e7"
+hash: "e886048b"
 id: "50e72364"
 read_when: "planning autowatch CLI surface and task scheduling behavior"
 summary: "V1 requirements for autowatch — a cron-driven daemon that monitors repositories and launches bash or Claude Code tasks in response."
@@ -302,7 +302,7 @@ Starts the watch daemon, blocks.
 
 ### `autowatch doctor`
 
-Check prerequisites and configuration health. Reports structured results. Warns about triggers with no tasks.
+Check prerequisites and configuration health. Reports structured results. Warns about triggers with no tasks. For the current repo's `.auto/watch/project.json` it reports every validation error at once, each with its code, path, field, value and message (the check's `errors` array in `--json`); a file that does not load is one error naming the field or line.
 
 ### `autowatch logs`
 

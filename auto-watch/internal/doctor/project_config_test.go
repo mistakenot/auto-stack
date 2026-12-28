@@ -54,3 +54,29 @@ func TestCheckProjectConfigValid(t *testing.T) {
 		t.Errorf("check = %+v, want ok naming the file", check)
 	}
 }
+
+// A project.json that does not load is one error naming the field, and the
+// line wherever the decoder gives a position.
+func TestCheckProjectConfigLoadErrorNamesFieldOrLine(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		want          []string
+	}{
+		{"syntax error", "\n{\n  \"id\": \"demo\",\n  \"tasks\": {,}\n}\n", []string{"invalid character ','", "line 4"}},
+		{"wrong type", "{\n  \"id\": \"demo\",\n  \"tasks\": {\n    \"a\": {\"type\": \"bash\", \"command\": \"true\", \"timeout\": 30}\n  }\n}\n", []string{"timeout", "line 4"}},
+		{"cut short", "{\n  \"id\": \"demo\",\n  \"tasks\": {", []string{"unexpected EOF", "line 3"}},
+		{"unknown field", `{"id": "demo", "tasks": {"a": {"type": "bash", "command": "true", "timout": "30m"}}}`, []string{`unknown field "timout"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, check := projectConfigCheck(t, tc.content)
+			if check.Status != "fail" || len(check.Errors) != 0 {
+				t.Errorf("check = %+v, want one load failure with no validation errors", check)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(check.Details, want) {
+					t.Errorf("details = %q, want it to contain %q", check.Details, want)
+				}
+			}
+		})
+	}
+}

@@ -88,14 +88,11 @@ func newStartCmd(application *app.App) *cobra.Command {
 			// what keeps a missing tmux or one bad Project from crash-looping the
 			// daemon under Restart=always.
 			checks, fatalFailed := doctor.Preflight(cmd.Context(), application.CWD, application.Backends.Names())
-			for _, check := range checks {
-				if check.Status == "ok" {
+			for i := range checks {
+				if checks[i].Status == "ok" {
 					continue
 				}
-				fmt.Fprintf(cmd.ErrOrStderr(), "%s: %s - %s\n", check.Name, check.Status, check.Message)
-				if check.Remediation != "" {
-					fmt.Fprintf(cmd.ErrOrStderr(), "  remediation: %s\n", check.Remediation)
-				}
+				writeDoctorCheck(cmd.ErrOrStderr(), &checks[i])
 			}
 			if fatalFailed {
 				return &ExitError{Code: 1, Err: errors.New("fatal preflight check failed; cannot start daemon")}
@@ -307,11 +304,8 @@ func newDoctorCmd(application *app.App) *cobra.Command {
 					return &ExitError{Code: 1, Err: err}
 				}
 			} else {
-				for _, check := range report.Checks {
-					fmt.Fprintf(cmd.OutOrStdout(), "%s: %s - %s\n", check.Name, check.Status, check.Message)
-					if check.Remediation != "" {
-						fmt.Fprintf(cmd.OutOrStdout(), "  remediation: %s\n", check.Remediation)
-					}
+				for i := range report.Checks {
+					writeDoctorCheck(cmd.OutOrStdout(), &report.Checks[i])
 				}
 				writeDoctorStats(cmd.OutOrStdout(), &report.Stats)
 			}
@@ -352,6 +346,22 @@ func runInvariants(cmd *cobra.Command, application *app.App) error {
 		return &ExitError{Code: 1}
 	}
 	return nil
+}
+
+// writeDoctorCheck prints one check as text: its status line, then, indented,
+// every error or detail behind it and the remediation.
+func writeDoctorCheck(w io.Writer, check *model.DoctorCheck) {
+	indent := func(text string) string { return strings.ReplaceAll(text, "\n", "\n    ") }
+	fmt.Fprintf(w, "%s: %s - %s\n", check.Name, check.Status, check.Message)
+	for i := range check.Errors {
+		fmt.Fprintf(w, "  error: %s\n", indent(textout.FormatValidationErrors(check.Errors[i:i+1])))
+	}
+	if check.Details != "" {
+		fmt.Fprintf(w, "  details: %s\n", indent(check.Details))
+	}
+	if check.Remediation != "" {
+		fmt.Fprintf(w, "  remediation: %s\n", check.Remediation)
+	}
 }
 
 // writeDoctorStats prints the doctor's ops stats as a short text block. A stat
