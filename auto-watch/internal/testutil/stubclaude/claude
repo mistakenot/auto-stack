@@ -27,6 +27,11 @@
 #                         parent wrapper
 #   slow[:SECS]           run for SECS (default 5), then behave as succeed
 #
+# With `--output-format stream-json` stdout is Claude's message stream instead of
+# text: a system/init message first (one MCP server connected, one failed, two
+# skills), then the text of the mode as the final result message. A mode that is
+# killed prints no result.
+#
 # Each call is recorded in a new numbered directory under
 # ${STUB_CLAUDE_RECORD_DIR:-<dir of this file>/stub-claude-calls}:
 #   argv (NUL-terminated arguments), cwd, prompt, mode
@@ -69,8 +74,12 @@ pwd >"$record/cwd"
 printf '%s' "$mode" >"$record/mode"
 
 prompt=
+stream=
 while [ "$#" -gt 0 ]; do
 	case "$1" in
+	--output-format)
+		if [ "${2:-}" = stream-json ]; then stream=1; fi
+		;;
 	-p | --print)
 		if [ "$#" -ge 2 ]; then
 			prompt=$2
@@ -83,9 +92,28 @@ while [ "$#" -gt 0 ]; do
 done
 printf '%s' "$prompt" >"$record/prompt"
 
+if [ -n "$stream" ]; then
+	cwd_json=$(pwd | sed 's/[\\"]/\\&/g')
+	printf '{"type":"system","subtype":"init","cwd":"%s","claude_code_version":"0.0.0-stub","mcp_servers":[{"name":"stub-ok","status":"connected","source":"project"},{"name":"stub-broken","status":"failed","source":"project"}],"skills":["one","two"]}\n' "$cwd_json"
+fi
+
+# answer IS_ERROR TEXT: print the final answer. TEXT must need no JSON escaping.
+answer() {
+	if [ -n "$stream" ]; then
+		printf '{"type":"result","subtype":"success","is_error":%s,"result":"%s"}\n' "$1" "$2"
+	else
+		printf '%s\n' "$2"
+	fi
+}
+
+# progress TEXT: text printed before the answer, which stream mode has no line for.
+progress() {
+	[ -n "$stream" ] || printf '%s\n' "$1"
+}
+
 succeed() {
 	printf 'written by stub claude\n' >stub-claude-output.txt
-	echo "stub claude: succeeded"
+	answer false "stub claude: succeeded"
 	exit 0
 }
 
@@ -103,24 +131,24 @@ succeed)
 	succeed
 	;;
 fail)
-	echo "stub claude: failing on purpose"
+	answer true "stub claude: failing on purpose"
 	echo "stub claude: error output" >&2
 	exit "${arg:-1}"
 	;;
 hang)
-	echo "stub claude: hanging until killed"
+	progress "stub claude: hanging until killed"
 	while :; do sleep 1; done
 	;;
 write)
 	printf 'written by stub claude\n' >"$arg" || exit 1
-	echo "stub claude: wrote $arg"
+	answer false "stub claude: wrote $arg"
 	exit 0
 	;;
 empty-success)
 	exit 0
 	;;
 die-silently)
-	echo "stub claude: killing parent wrapper $PPID"
+	progress "stub claude: killing parent wrapper $PPID"
 	sleep "${arg:-1}"
 	kill -KILL "$PPID"
 	exit 0
@@ -135,14 +163,14 @@ partial-exit-file)
 		fi
 		exit_file=$(dirname -- "$launch")/exit-code
 	fi
-	echo "stub claude: leaving empty $exit_file and killing parent wrapper $PPID"
+	progress "stub claude: leaving empty $exit_file and killing parent wrapper $PPID"
 	sleep "${arg:-1}"
 	: >"$exit_file"
 	kill -KILL "$PPID"
 	exit 0
 	;;
 slow)
-	echo "stub claude: running for ${arg:-5}s"
+	progress "stub claude: running for ${arg:-5}s"
 	sleep "${arg:-5}"
 	succeed
 	;;

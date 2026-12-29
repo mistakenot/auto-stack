@@ -28,18 +28,28 @@ BRANCH: %s
 // passed as `claude --session-id <id>` so the run row links to its Session. It
 // must be a UUID (NewSessionID) — anything else is rejected rather than quoted
 // into a shell line. Empty omits the flag, and a bash run ignores it.
+//
+// A claude run's stdout goes to StreamFile, not to the output log; see
+// AppendAnswer.
 func InnerCommand(taskType, agentSessionID string) (string, error) {
 	switch taskType {
 	case "bash":
 		return `bash -lc "$(cat "$RUN_DIR/command.txt")"`, nil
 	case "claude":
-		if agentSessionID == "" {
-			return `claude --dangerously-skip-permissions -p "$(cat "$RUN_DIR/prompt.txt")"`, nil
+		claude := "claude --dangerously-skip-permissions"
+		if agentSessionID != "" {
+			if !sessionIDPattern.MatchString(agentSessionID) {
+				return "", fmt.Errorf("agent session id %q is not a UUID", agentSessionID)
+			}
+			claude += " --session-id " + agentSessionID
 		}
-		if !sessionIDPattern.MatchString(agentSessionID) {
-			return "", fmt.Errorf("agent session id %q is not a UUID", agentSessionID)
-		}
-		return `claude --dangerously-skip-permissions --session-id ` + agentSessionID + ` -p "$(cat "$RUN_DIR/prompt.txt")"`, nil
+		// The stream file holds tool output, so only the user may read it. If it
+		// cannot be created the run goes ahead as plain text, with no record.
+		return `if (umask 077 && : > "$RUN_DIR/` + StreamFile + `") 2>/dev/null; then
+  ` + claude + ` --output-format stream-json --verbose -p "$(cat "$RUN_DIR/prompt.txt")" > "$RUN_DIR/` + StreamFile + `"
+else
+  ` + claude + ` -p "$(cat "$RUN_DIR/prompt.txt")"
+fi`, nil
 	default:
 		return "", fmt.Errorf("unsupported task type %q", taskType)
 	}
