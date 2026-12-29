@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -171,6 +172,31 @@ func (r *stubRun) startRun() stubclaude.Call {
 	return calls[0]
 }
 
+// wantStartup checks that `run get` shows what the stub reported it started
+// with, a failed MCP server included, and returns the run's output_tail.
+func (r *stubRun) wantStartup(cwd string) string {
+	r.t.Helper()
+	var view struct {
+		OutputTail string          `json:"output_tail"`
+		Startup    json.RawMessage `json:"startup"`
+	}
+	if err := json.Unmarshal([]byte(r.cli("run", "get", "1")), &view); err != nil {
+		r.t.Fatalf("unmarshal run get: %v", err)
+	}
+	var got bytes.Buffer
+	if err := json.Compact(&got, view.Startup); err != nil {
+		r.t.Fatal(err)
+	}
+	want := fmt.Sprintf(`{"claude_version":"0.0.0-stub","cwd":%q,"mcp_servers":[{"name":"stub-ok","status":"connected"},{"name":"stub-broken","status":"failed"}],"skills":2}`, cwd)
+	if got.String() != want {
+		r.t.Fatalf("startup = %s\nwant %s", got.String(), want)
+	}
+	if text := r.cli("run", "get", "1", "--text"); !strings.Contains(text, "skills=2 mcp_servers=[stub-ok=connected, stub-broken=failed]") {
+		r.t.Fatalf("run get --text lacks the startup line:\n%s", text)
+	}
+	return view.OutputTail
+}
+
 func exitCode(event stubEvent) any { return event.Metadata["exit_code"] }
 
 func TestStubClaudeSucceedCompletesRun(t *testing.T) {
@@ -184,8 +210,8 @@ func TestStubClaudeSucceedCompletesRun(t *testing.T) {
 	// The daemon passes the permission-bypass flag and the prompt, wrapped in
 	// its context block, and runs the agent in a worktree of its own.
 	// The daemon also assigns the agent its Session id up front.
-	if len(call.Argv) != 5 || !reflect.DeepEqual([]string{call.Argv[0], call.Argv[1], call.Argv[3]}, []string{"--dangerously-skip-permissions", "--session-id", "-p"}) || call.Argv[4] != call.Prompt {
-		t.Fatalf("argv = %q, want [--dangerously-skip-permissions --session-id <uuid> -p <prompt>]", call.Argv)
+	if len(call.Argv) != 8 || !reflect.DeepEqual(append(slices.Clone(call.Argv[:2]), call.Argv[3:7]...), []string{"--dangerously-skip-permissions", "--session-id", "--output-format", "stream-json", "--verbose", "-p"}) || call.Argv[7] != call.Prompt {
+		t.Fatalf("argv = %q, want [--dangerously-skip-permissions --session-id <uuid> --output-format stream-json --verbose -p <prompt>]", call.Argv)
 	}
 	// The run row carries exactly the id the agent was launched with, in both
 	// the list and the get rung.
@@ -221,6 +247,9 @@ func TestStubClaudeSucceedCompletesRun(t *testing.T) {
 	if !strings.HasPrefix(call.Cwd, repo+string(os.PathSeparator)) || !strings.HasSuffix(call.Cwd, "--tidy-docs") {
 		t.Errorf("cwd = %q, want a tidy-docs worktree under %s", call.Cwd, repo)
 	}
+	if tail := r.wantStartup(call.Cwd); tail != "stub claude: succeeded" {
+		t.Errorf("output_tail = %q, want only claude's answer", tail)
+	}
 	if _, err := os.Stat(filepath.Join(call.Cwd, stubclaude.OutputFile)); err != nil {
 		t.Errorf("stub output file missing from the worktree: %v", err)
 	}
@@ -228,11 +257,14 @@ func TestStubClaudeSucceedCompletesRun(t *testing.T) {
 
 func TestStubClaudeFailFailsRun(t *testing.T) {
 	r := newStubRun(t, stubclaude.ModeFail+":3")
-	r.startRun()
+	call := r.startRun()
 	event := r.tickUntilTerminal()
 
 	if event.EventType != "task_failed" || exitCode(event) != float64(3) {
 		t.Fatalf("want task_failed with exit code 3, got %+v", event)
+	}
+	if tail := r.wantStartup(call.Cwd); !strings.Contains(tail, "stub claude: failing on purpose") || !strings.Contains(tail, "stub claude: error output") {
+		t.Errorf("output_tail = %q, want claude's answer and its stderr", tail)
 	}
 }
 
@@ -299,15 +331,17 @@ func (r *stubRun) tickPastDeadline() stubEvent {
 // timed out.
 func TestStubClaudeHangIsReapedAtDeadline(t *testing.T) {
 	r := newStubRun(t, stubclaude.ModeHang)
-	r.startRun()
+	call := r.startRun()
 	r.tick(r.start.Add(time.Minute))
 	if event, ok := r.terminal(); ok {
 		t.Fatalf("hung run ended under its deadline: %+v", event)
 	}
+	r.wantStartup(call.Cwd) // already there while it hangs
 	event := r.tickPastDeadline()
 	if event.EventType != "task_failed" || event.Metadata["reason"] != "timed_out" || exitCode(event) != nil {
 		t.Fatalf("want task_failed, reason timed_out, no exit code; got %+v", event)
 	}
+	r.wantStartup(call.Cwd)
 }
 
 // A run whose wrapper dies before writing its exit-code file keeps its session

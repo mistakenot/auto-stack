@@ -12,6 +12,7 @@ import (
 	"github.com/mistakenot/auto-watch/internal/config"
 	"github.com/mistakenot/auto-watch/internal/daemon"
 	"github.com/mistakenot/auto-watch/internal/model"
+	"github.com/mistakenot/auto-watch/internal/runner"
 	"github.com/mistakenot/auto-watch/internal/store"
 	"github.com/mistakenot/auto-watch/internal/textout"
 	"github.com/mistakenot/auto-watch/internal/timeparse"
@@ -102,6 +103,9 @@ type runJSON struct {
 	// missing or has been pruned.
 	Readonly *bool    `json:"readonly"`
 	Writable []string `json:"writable"`
+	// Startup is what claude reported it started with; null when that is not on
+	// record (see runner.ReadStartup).
+	Startup *runner.Startup `json:"startup"`
 }
 
 func newRunCmd(application *app.App) *cobra.Command {
@@ -191,7 +195,12 @@ func newRunGetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "get <id>",
 		Short: "Show a single run in full (JSON by default)",
-		Args:  cobra.ExactArgs(1),
+		Long: `Show a single run in full (JSON by default).
+
+For a claude run, "startup" is what it started with: Claude version, folder, MCP
+servers with their connection status, and number of skills. All its messages so
+far are in claude-stream.jsonl in "runtime_dir".`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := strconv.ParseInt(strings.TrimSpace(args[0]), 10, 64)
 			if err != nil {
@@ -218,6 +227,11 @@ func newRunGetCmd() *cobra.Command {
 			}
 			if found {
 				projection.setReadonly(meta)
+			}
+			// A record that cannot be read must not hide the rest of the run.
+			projection.Startup, err = runner.ReadStartup(run.RuntimeDir)
+			if err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: startup is not shown: %v\n", err)
 			}
 			if textOutput {
 				writeRunGetText(cmd.OutOrStdout(), &projection)
@@ -373,12 +387,29 @@ func writeRunGetText(w interface{ Write([]byte) (int, error) }, run *runJSON) {
 		{"worktree_path", strOrNull(run.WorktreePath)},
 		{"readonly", readonly},
 		{"writable", writable},
+		{"startup", startupText(run.Startup)},
 		{"error_message", run.ErrorMessage},
 		{"output_tail", run.OutputTail},
 	}
 	for _, f := range fields {
 		fmt.Fprintf(w, "%s: %s\n", f[0], f[1])
 	}
+}
+
+// startupText renders Startup on one line, each MCP server as name=status.
+func startupText(startup *runner.Startup) string {
+	if startup == nil {
+		return "null"
+	}
+	servers := "null"
+	if startup.MCPServers != nil {
+		parts := make([]string, 0, len(startup.MCPServers))
+		for _, server := range startup.MCPServers {
+			parts = append(parts, server.Name+"="+server.Status)
+		}
+		servers = "[" + strings.Join(parts, ", ") + "]"
+	}
+	return fmt.Sprintf("claude_version=%s cwd=%s skills=%s mcp_servers=%s", startup.ClaudeVersion, startup.Cwd, intPtrOrNull(startup.Skills), servers)
 }
 
 func strOrNull(s *string) string {

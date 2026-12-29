@@ -1,5 +1,5 @@
 ---
-hash: "a21e53f3"
+hash: "3d0f31b9"
 id: "50e72364"
 read_when: "planning autowatch CLI surface and task scheduling behavior"
 summary: "V1 requirements for autowatch — a cron-driven daemon that monitors repositories and launches bash or Claude Code tasks in response."
@@ -138,6 +138,8 @@ A `readonly` run starts only when all of these hold. Otherwise it fails with the
 - Every `writable` folder exists.
 
 `autowatch run get` shows `readonly` and `writable` for each run.
+
+`autowatch run get` also shows `startup`, what each daemon-started `claude` run reported it started with: `claude_version`, `cwd`, the name and connection status of each MCP server, and the number of `skills`. It is there while the run is still going, and after a run that failed or was stopped. It is `null` when Claude never got far enough to report it. A failed MCP server does not fail the run.
 
 Rules, each reported as a structured validation error:
 - `readonly` is only for `claude` tasks (`readonly_requires_claude`), and `writable` is only valid with `readonly` (`writable_requires_readonly`).

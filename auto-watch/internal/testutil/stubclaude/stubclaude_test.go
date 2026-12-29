@@ -127,7 +127,7 @@ func TestSucceedIsTheDefaultAndRecordsTheCall(t *testing.T) {
 	call := calls[0]
 	// $(cat prompt.txt) in the launch script drops trailing newlines.
 	wantPrompt := strings.TrimRight(prompt, "\n")
-	wantArgv := []string{"--dangerously-skip-permissions", "-p", wantPrompt}
+	wantArgv := []string{"--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose", "-p", wantPrompt}
 	if !reflect.DeepEqual(call.Argv, wantArgv) {
 		t.Errorf("argv = %q, want %q", call.Argv, wantArgv)
 	}
@@ -158,10 +158,16 @@ func TestFailExitsNonZeroWithOutput(t *testing.T) {
 		t.Fatal("fail must not write the output file")
 	}
 	// tee runs in a process substitution the wrapper does not wait for.
-	waitFor(t, "stub output in output.log", func() bool {
+	waitFor(t, "stub stderr in output.log", func() bool {
 		out, _ := os.ReadFile(l.output)
-		return strings.Contains(string(out), "failing on purpose") && strings.Contains(string(out), "error output")
+		return strings.Contains(string(out), "error output")
 	})
+	// stdout is the message stream, in its own file until the daemon copies the
+	// answer over.
+	answer, err := runner.ReadAnswer(filepath.Dir(l.output))
+	if err != nil || answer != "stub claude: failing on purpose" {
+		t.Fatalf("answer = %q, %v", answer, err)
+	}
 }
 
 func TestEmptySuccessChangesNothing(t *testing.T) {

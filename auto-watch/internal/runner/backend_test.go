@@ -65,9 +65,13 @@ func TestInnerCommandSessionID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InnerCommand(claude, id): %v", err)
 	}
-	want := `claude --dangerously-skip-permissions --session-id ` + id + ` -p "$(cat "$RUN_DIR/prompt.txt")"`
-	if claude != want {
-		t.Fatalf("claude inner command = %q, want %q", claude, want)
+	for _, want := range []string{
+		`claude --dangerously-skip-permissions --session-id ` + id + ` --output-format stream-json --verbose -p "$(cat "$RUN_DIR/prompt.txt")" > "$RUN_DIR/claude-stream.jsonl"`,
+		`claude --dangerously-skip-permissions --session-id ` + id + ` -p "$(cat "$RUN_DIR/prompt.txt")"` + "\n",
+	} {
+		if !strings.Contains(claude, want) {
+			t.Fatalf("claude inner command = %q, want it to contain %q", claude, want)
+		}
 	}
 
 	// A bash run launches no agent: the id is ignored.
