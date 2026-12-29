@@ -197,23 +197,19 @@ func newRunGetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "get <id>",
 		Short: "Show everything about one run (JSON by default)",
-		Long: `Show everything about one run: state, failure_reason, error_message, exit code,
-times, where its files are, whether it was readonly, and the end of its output
-(output_tail; the whole of it is in the file at output_path).
+		Long: `Inspect a Run's state, failure_reason, error_message, exit code, times,
+file paths and readonly setting. For output beyond output_tail, read output_path.
 
-For a Claude run the daemon started:
-  - claude-stream.jsonl in runtime_dir has every message so far, one JSON object
-    a line. Use it to follow a live run or see what a failed one did.
-  - The output has only errors until the daemon ends the run; then the final
-    answer is added.
-  - startup is what Claude reported when it started: claude_version, cwd,
-    mcp_servers with their status (pending: still connecting at that moment, not
-    failed) and the number of skills. null if it never reported it.
-  - agent_session_id names Claude's own transcript:
-    find ~/.claude/projects -name "<agent_session_id>.jsonl"
+For a Claude Run:
+  - Follow live or failed Runs in runtime_dir/claude-stream.jsonl. Each line
+    holds one Message. Output shows errors until the Run ends, then adds the answer.
+  - startup reports claude_version, cwd, mcp_servers and the number of skills.
+    Pending servers were still connecting. startup is null if Claude never reported it.
+  - Pass agent_session_id to "auto search session get" to read the Session.
+    If unindexed, look for <agent_session_id>.jsonl under ~/.claude/projects/.
+    A failed launch may leave no Session.
 
-With --text a failed run also gets next_step: what to do about its reason. The
-same advice for every reason is in "auto watch docs".`,
+For failed Runs, --text adds next_step. See "auto watch docs" for all failure reasons.`,
 		Example: `  auto watch run get 1234
   auto watch run get 1234 --text`,
 		Args: cobra.ExactArgs(1),
