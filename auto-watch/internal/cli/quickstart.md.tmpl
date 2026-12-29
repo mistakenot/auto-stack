@@ -74,7 +74,7 @@ auto watch trigger remove --id weekday-mornings
 auto watch task remove --id triage-prs
 ```
 
-There is no pause switch: unlinking the task is how to pause it. If it was the trigger's only task, `auto watch health` reports `trigger_without_tasks` and exits 1 until you link one again.
+There is no pause switch: unlinking the task is how to pause it. If it was the trigger's only task, `auto watch health` reports `trigger_without_tasks` and exits 1 until you link one again. To take the whole repo off `auto watch`, see "Pausing and removing" in `auto watch docs`.
 
 Or edit `.auto/watch/project.json`, then check it with `auto watch doctor`:
 

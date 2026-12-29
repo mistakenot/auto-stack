@@ -109,11 +109,13 @@ Each key of `triggers` is a trigger id.
 - **Still running?** A task does not start again from the same trigger while its last run from that trigger is active. A plain cron drops that fire. A file_created trigger, or a cron with onlyIfBranchHasChanged, delivers it later.
 - **After failures** a task waits 1, 2, 4 ... 64 minutes from its last failure. After {{.QuarantineAfter}} failures of its own ({{.QuarantineReasons}}) since its last success it is quarantined: no trigger starts it. A success, an edit to its command, prompt, readonly or writable, or `auto watch task unquarantine` clears this. Changing only timeout or backend does not.
 
-## Pausing
+## Pausing and removing
 
 There is no pause switch. Unlink the task from its triggers (`auto watch trigger remove-task`), and link it again to resume (`auto watch trigger add-task`). Until then a trigger with no tasks makes `auto watch health` exit 1 and `auto watch doctor` warn; removing the trigger avoids that.
 
 That does not stop a run already going. Only `auto watch clean --force` does, and it stops every run in every project.
+
+To take a repo off `auto watch` altogether, delete its entry in `~/.auto/projects.json` (no command does this; other auto tools read the file too), then its `.auto/watch` folder.
 
 ## Failure reasons
 
