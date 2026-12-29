@@ -69,9 +69,8 @@ Give exactly one of --claude or --bash:
 
 A --readonly run starts only while the main checkout is on its default branch
 and every --writable folder exists; otherwise it fails and says why. It cannot
-commit, and what it writes to a --writable folder stays uncommitted. A daemon at
-v0.33.0 or older rejects a project.json that uses readonly and skips the whole
-project, so upgrade and restart every daemon first.`,
+commit, and what it writes to a --writable folder stays uncommitted. Every
+daemon that serves the repo must be newer than v0.33.0, or it skips the project.`,
 		Example: `  # Reads the repo, never changes it
   auto watch task create --id triage-prs --claude "/triage-prs" --readonly --timeout 30m
 

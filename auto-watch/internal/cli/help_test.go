@@ -379,3 +379,12 @@ func TestDefaultsStatedInHelpText(t *testing.T) {
 		}
 	}
 }
+
+// Claude's Bash tool shows about 30,000 characters of output. Past that an
+// agent gets a preview of the reference instead of the reference.
+func TestDocsFitInOneToolResult(t *testing.T) {
+	const limit = 30_000
+	if n := len(docsOutput(t, "docs")); n > limit {
+		t.Errorf("auto watch docs prints %d bytes, over %d: an agent cannot read it in one go", n, limit)
+	}
+}

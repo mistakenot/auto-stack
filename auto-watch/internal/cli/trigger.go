@@ -55,8 +55,7 @@ Types:
                 already there on its first check do not fire it. --cron and
                 --only-if-branch-changed are ignored.
 
-A cron time missed while the daemon was down fires once when it is back, not
-once per missed time.
+Cron times missed while the daemon was down fire once in all when it is back.
 
 Changing an existing trigger to file_created, or changing its --glob, can fire
 it once for files already there that it was not matching before.`,

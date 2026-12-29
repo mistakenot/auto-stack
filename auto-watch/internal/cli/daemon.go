@@ -33,6 +33,7 @@ func newDaemonInstallCmd(application *app.App) *cobra.Command {
 		Use:   "install",
 		Short: "Install the background service, or update it",
 		Long: `Install the daemon as a background service for this user, and start it. No sudo.
+Run "auto watch init" in a project first, or the daemon cannot start.
 Safe to repeat. It writes ~/.config/systemd/user/autowatch.service. If the
 service was already running and an option changed, run "auto watch daemon
 restart" to apply it.

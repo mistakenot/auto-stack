@@ -124,38 +124,37 @@ func walkCommands(watch *cobra.Command, visit func(name string, cmd *cobra.Comma
 }
 
 // commandReference is every command's own help, so the docs cannot disagree
-// with --help.
+// with --help. It leaves out the examples to stay readable in one tool result.
 func commandReference(watch *cobra.Command) string {
 	var b strings.Builder
 	walkCommands(watch, func(name string, cmd *cobra.Command) {
+		if cmd.HasSubCommands() || cmd.Name() == "docs" || cmd.Name() == "quickstart" {
+			return // groups only point at their commands; the guides, at each other
+		}
 		args := strings.TrimPrefix(cmd.Use, cmd.Name())
 		fmt.Fprintf(&b, "### %s%s\n\n%s\n\n", name, args, strings.TrimSpace(cmd.Long))
 		if flags := flagUsages(cmd); flags != "" {
 			fmt.Fprintf(&b, "```text\n%s\n```\n\n", flags)
 		}
-		if cmd.Example != "" {
-			fmt.Fprintf(&b, "```bash\n%s\n```\n\n", dedent(cmd.Example))
-		}
 	})
 	return strings.TrimSpace(b.String())
 }
 
-// flagUsages is the command's own flags without --help, which cobra adds only to
-// the command being run.
+// flagUsages lists the command's own flags, one per line without the column
+// padding of --help. It leaves out --help, and --text and --json, which the docs
+// list in one place.
 func flagUsages(cmd *cobra.Command) string {
-	if help := cmd.LocalFlags().Lookup("help"); help != nil {
-		help.Hidden = true
+	for _, name := range []string{"help", "text", "json"} {
+		if flag := cmd.LocalFlags().Lookup(name); flag != nil {
+			flag.Hidden = true
+		}
 	}
-	return strings.TrimRight(cmd.LocalFlags().FlagUsages(), "\n")
-}
-
-// dedent removes the two-space indent cobra examples carry.
-func dedent(text string) string {
-	lines := strings.Split(strings.Trim(text, "\n"), "\n")
-	for i := range lines {
-		lines[i] = strings.TrimPrefix(lines[i], "  ")
+	var b strings.Builder
+	for line := range strings.Lines(cmd.LocalFlags().FlagUsages()) {
+		flag, usage, _ := strings.Cut(strings.TrimSpace(line), "   ")
+		fmt.Fprintf(&b, "%s  %s\n", flag, strings.TrimSpace(usage))
 	}
-	return strings.Join(lines, "\n")
+	return strings.TrimSpace(b.String())
 }
 
 // commandsWithFlag lists the commands that have the given output flag, which is
@@ -164,7 +163,7 @@ func commandsWithFlag(watch *cobra.Command, flag string) string {
 	var names []string
 	walkCommands(watch, func(name string, cmd *cobra.Command) {
 		if cmd.LocalFlags().Lookup(flag) != nil {
-			names = append(names, "`"+name+"`")
+			names = append(names, "`"+strings.TrimPrefix(name, "auto watch ")+"`")
 		}
 	})
 	return strings.Join(names, ", ")

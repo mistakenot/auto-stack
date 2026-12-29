@@ -18,7 +18,7 @@ The `rpcserver` conformance tests include a binary-tier fixture that builds `./c
 
 An agent with only the binary must be able to manage scheduled agents. Its sources are `--help`, `auto watch quickstart` (short, by task) and `auto watch docs` (full reference). Change them with the behaviour:
 
-- Prose lives in `internal/cli/quickstart.md.tmpl` and `docs.md.tmpl`; the command reference in `docs` is each command's own `Long`, flags and `Example`.
+- Prose lives in `internal/cli/quickstart.md.tmpl` and `docs.md.tmpl`; the command reference in `docs` is each command's own `Long` and flags. `docs` must stay under 30,000 bytes, about what Claude's Bash tool shows of one output.
 - Allowed values come from the code's lists (`model.TaskTypes`, `model.TriggerTypes`, `daemon.FailureReasons`, the Backend registry), never typed by hand.
 - A new config field needs an entry in the field maps of `docs.go`; a new failure reason needs one in `failure_reasons.go`, which also supplies `next_step` in `run get --text`. `help_test.go` fails without them, for a command or flag with no text, for a JSON example that does not validate, and for a documented command that does not parse.
 - Error messages name the field, the bad value and the command or edit that fixes it (`errors_test.go`).

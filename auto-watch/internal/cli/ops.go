@@ -48,6 +48,7 @@ func newStartCmd(application *app.App) *cobra.Command {
 		Short: "Run the daemon in this terminal",
 		Long: `Run the daemon in this terminal until you stop it. For normal use install it as
 a service with "auto watch daemon install". Only one daemon can run per user.
+Run "auto watch init" in a project first, or it refuses to start.
 
 It checks every registered project once a minute, and reads each project.json
 again every time. It reads ~/.auto/watch/settings.json only at start, so restart
@@ -630,9 +631,8 @@ func newHealthCmd(application *app.App) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "health",
 		Short: "Show problems that need attention; exits 1 if there are any",
-		Long: `Show problems that need attention, in every project: a daemon that stopped
-checking, quarantined tasks, tasks that failed 3 or more times in 24 hours,
-stuck runs, triggers with no tasks, low disk space. Exits 1 if there are any.
+		Long: `Show problems that need attention, in every project, such as a stopped daemon, a
+quarantined task or a trigger with no tasks. Exits 1 if there are any.
 "auto watch docs" explains each type.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			db, err := openStore(cmd.Context())

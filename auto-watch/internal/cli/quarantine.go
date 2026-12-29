@@ -122,9 +122,8 @@ folder.
 A task is quarantined after quarantine_after_failures failed runs of its own
 since its last success (machine-wide setting, default 8). See which are with
 "auto watch health" or "auto watch task list". A successful run, or an edit to
-the task's command, prompt, readonly or writable, lifts it too. Clearing a task
-that is only waiting after a failure, or has no failures at all, succeeds and
-reports what it found.`,
+the task's command, prompt, readonly or writable, lifts it too. It also ends the
+wait after a failure of a task that is not quarantined.`,
 		Example: `  auto watch task unquarantine my-project triage-prs`,
 		Args:    cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
