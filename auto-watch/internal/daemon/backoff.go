@@ -223,3 +223,14 @@ func (s *Service) logBackoff(ctx context.Context, projectID, triggerID, taskID s
 		Metadata:  map[string]any{"next_eligible": nextEligible.UTC().Format(time.RFC3339)},
 	})
 }
+
+// QuarantineReasons is the failure reasons that count toward quarantine.
+func QuarantineReasons() []string {
+	var out []string
+	for _, reason := range FailureReasons {
+		if taskFailure(reason) {
+			out = append(out, reason)
+		}
+	}
+	return out
+}

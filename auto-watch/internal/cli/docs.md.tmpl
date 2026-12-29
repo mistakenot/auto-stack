@@ -1,0 +1,179 @@
+# auto watch reference
+
+Runs bash commands and Claude agents on a schedule, or when files appear. Short version: `auto watch quickstart`.
+
+- A **task** says what to run. A **trigger** says when, and lists the tasks it fires. Both live in the repo's `.auto/watch/project.json`.
+- A **run** is one execution of a task by the daemon.
+- One **daemon** per user serves every registered project on this machine. It checks once a minute.
+
+## Files
+
+| Path | What it is |
+|---|---|
+| `<repo>/.auto/watch/project.json` | This project's tasks and triggers. Commit it. Created by `auto watch init`. |
+| `<repo>/.auto/watch/worktrees/` | Worktrees of Claude runs (git-ignored). |
+| `~/.auto/watch/settings.json` | Machine-wide settings. Optional; you create it. |
+| `~/.auto/projects.json` | The registered projects. Written by `auto watch init`. |
+| `~/.auto/watch/runs/<id>/` | One run's files: `prompt.txt` or `command.txt`, `launch.sh`, `output.log`, `exit-code`. |
+| `~/.auto/watch/logs.sqlite` | Runs and events. Read it with `auto watch run` and `auto watch logs`. |
+| `~/.auto/watch/heartbeat.json` | When the daemon last completed a check. |
+
+A run, with its files, is deleted {{.RetentionDays}} days after it ends, and an event {{.RetentionDays}} days after it happened (`auto watch start --retention-days 30`). A run whose worktree was kept stays until that worktree is gone.
+
+## Editing project.json by hand
+
+Editing the file is as good as using the commands. Then run `auto watch doctor` in the repo: its `project_config` check lists every invalid field at once, with its path, value and what to change. A file that is not valid JSON, or has an unknown field, is reported as one error, because nothing after it can be read.
+
+No restart is needed: the daemon reads the file again at every check. An invalid task or trigger is skipped and the rest still run. A file that cannot be read stops the whole project. A trigger that lists a missing or invalid task is itself invalid, so none of its tasks fire.
+
+```json
+{
+  "id": "my-project",
+  "tasks": {
+    "audit-docs": {
+      "type": "claude",
+      "prompt": "/audit-docs and write the result to docs/reports",
+      "readonly": true,
+      "writable": ["docs/reports"],
+      "timeout": "30m"
+    },
+    "run-etl": { "type": "bash", "command": "auto etl run", "backend": "tmux" }
+  },
+  "triggers": {
+    "nightly": { "type": "cron", "when": "0 2 * * *", "tasks": ["audit-docs", "run-etl"], "onlyIfBranchHasChanged": "main" },
+    "new-docs": { "type": "file_created", "glob": "docs/**/*.md", "tasks": ["audit-docs"] }
+  }
+}
+```
+
+### Project
+
+{{.ProjectFields}}
+### Task
+
+Each key of `tasks` is a task id.
+
+{{.TaskFields}}
+### Trigger
+
+Each key of `triggers` is a trigger id.
+
+{{.TriggerFields}}
+## settings.json
+
+`~/.auto/watch/settings.json` applies to every project on this machine. The daemon reads it only when it starts: after a change run `auto watch doctor` (its `watch_settings` check validates the file), then `auto watch daemon restart`. An invalid value stops the daemon from starting. An unknown key is ignored, so check the spelling.
+
+```json
+{
+  "default_backend": "tmux",
+  "quarantine_after_failures": 5,
+  "git_timeout": "2m"
+}
+```
+
+### Settings
+
+{{.SettingsFields}}
+## Where a run works
+
+| Task | Folder | Can change the repo |
+|---|---|---|
+| bash | the main checkout | yes |
+| claude | its own git worktree | yes, in the worktree |
+| claude with readonly | the main checkout | no, except the `writable` folders |
+
+**In a worktree.** The run starts on a detached HEAD at the local default branch. `auto watch` does not fetch, so that is as new as your last pull. The agent must create a branch before it commits, and push it. The worktree is removed {{.WorktreeTTL}} after the run ends; one with uncommitted changes is kept until you deal with it.
+
+**What a Claude agent is told.** The daemon runs `claude -p` with permission prompts off, and puts this block before the prompt:
+
+```text
+<autowatch-context>
+PROJECT_ID: my-project
+TRIGGER_TYPE: cron
+TRIGGER_ID: nightly
+RESOURCE_KEY: cron:nightly
+BRANCH: main
+</autowatch-context>
+```
+
+`BRANCH` is the default branch. With `task run`, `TRIGGER_TYPE` is `manual`. A `file_created` run is not told which files are new: the prompt must say how to find them.
+
+**Environment.** A run does not get your shell's environment. PATH is the daemon's: `~/.local/bin:/usr/local/bin:/usr/bin:/bin` unless you set it with `auto watch daemon install --path-env <path>`. Bash tasks also read your login profile. Under tmux, other variables come from the tmux server, which may have been running before the daemon.
+
+**Backends.** {{.Backends}}. `tmux` runs each run in a detached tmux session. `herdr` opens it in a pane of the running herdr session (herdr 0.9.0 or newer).
+
+## Read-only tasks
+
+`readonly` is for agents that need the repo's context but do not change code: triage, audits, summaries, filing beads.
+
+- **Blocked:** every write inside the repo, by any program the agent starts: files, `.git`, commits, `git fetch`, switching branch, new worktrees. They fail with "Read-only file system".
+- **Not blocked:** Bash, MCP servers, `gh`, the network, and files outside the repo (`~/.claude`, `/tmp`).
+- **`writable`** lists existing folders the agent may write to. Each is a folder relative to the repo root: not a file, a glob, `.git` or the repo root. A missing folder fails the start.
+- **Nothing is committed.** Files it writes stay uncommitted in your main checkout until someone commits them.
+- **Tools that write to read.** Some tools need write access even to read. Beads (`br`) is one: add `.beads`.
+- **It starts only when** the machine is Linux and allows it (`auto watch doctor` has a `readonly` check once a task uses it), the main checkout is on its default branch, and every writable folder exists. Uncommitted changes are fine. Otherwise the run fails with `start_failed`; it never falls back to a worktree or to write access.
+- **It guards against accidents, not attacks.** An agent can still ask a program outside, such as tmux, to write. Others can change the checkout while it reads.
+- **Upgrade first.** A daemon at v0.33.0 or older rejects a project.json that uses `readonly` or `writable`, and skips the whole project. Upgrade and restart every daemon that serves the repo before you commit one.
+
+## When triggers fire
+
+- **cron:** in this machine's local time. A new trigger does not fire for times already past. Times missed while the daemon was down fire once when it is back, not once each. Changing the schedule can fire it once, if the new schedule had a time since the last fire.
+- **file_created:** compares the files matching the glob with the last check. Files there at the first check do not fire it. A file deleted and created again does. Several new files in one check fire it once. It sees every file on disk, git-ignored ones and `.auto/watch/worktrees/` too, so start the glob with a folder: `docs/**/*.md`, not `**/*.md`.
+- **onlyIfBranchHasChanged:** the first due time fires; after that only when the branch has moved since the last fire. It looks at the local branch and does not fetch.
+- **Still running?** A task does not start again from the same trigger while its last run from that trigger is active. A plain cron drops that fire. A file_created trigger, or a cron with onlyIfBranchHasChanged, delivers it later.
+- **After failures** a task waits 1, 2, 4 ... 64 minutes from its last failure. After {{.QuarantineAfter}} failures of its own ({{.QuarantineReasons}}) since its last success it is quarantined: no trigger starts it. A success, an edit to its command, prompt, readonly or writable, or `auto watch task unquarantine` clears this. Changing only timeout or backend does not.
+
+## Pausing
+
+There is no pause switch. To pause a task, unlink it from its triggers: `auto watch trigger remove-task`. To resume, `auto watch trigger add-task`. A trigger left with no tasks makes `auto watch health` exit 1 (`trigger_without_tasks`) and `auto watch doctor` warn. To avoid that, remove the trigger and create it again later.
+
+Pausing does not stop a run already going. Only `auto watch clean --force` does, and it stops every run in every project.
+
+## Failure reasons
+
+`failure_reason` in `auto watch run get`, and the values of `run list --reason`. `error_message` has the detail.
+
+{{.FailureReasons}}
+It is null for a run that never got going within {{.PendingTimeout}} ("worker did not start"); treat that as start_failed.
+
+`output_path` is the whole output. Claude prints only its final answer there. For everything it did, find its transcript by `agent_session_id`:
+
+```bash
+find ~/.claude/projects -name "<agent_session_id>.jsonl"
+```
+
+## Health issues
+
+`auto watch health` lists these and exits 1 if there are any.
+
+| Type | Meaning and what to do |
+|---|---|
+| `stale_heartbeat` | No completed check in over 3 minutes: the daemon is off or stuck. Run `auto watch doctor`. |
+| `task_quarantined` | Stopped after repeated failures. Fix the task, then `auto watch task unquarantine`. |
+| `repeated_failures` | A task failed 3 or more times in 24 hours. Stays until those runs are 24 hours old, even once fixed. |
+| `repeated_dedup_skips` | A task was still running at its next fire 3 or more times in 24 hours. Run it less often, or lower its timeout. |
+| `trigger_without_tasks` | The trigger does nothing. Link a task or remove it. |
+| `old_running_run` | Running for over 2 hours. Expected if its timeout is longer. |
+| `old_pending_run` | Did not start within {{.PendingTimeout}}. The daemon cleans it up. |
+| `stop_unconfirmed` | Past its timeout, but the backend could not confirm it stopped. The daemon keeps trying. |
+| `backend_unavailable` | Running on a backend this version does not have. It blocks its task until its timeout. |
+| `low_disk` | Less than 1 GiB free where `~/.auto/watch` is. |
+
+`status` answers "is it on?", `health` "is anything failing?", `doctor` "is it set up properly?".
+
+## Output and exit codes
+
+- JSON by default (`--text` for text): {{.JSONCommands}}. `auto watch doctor --invariants` is always JSON.
+- Text by default (`--json` for JSON): {{.TextCommands}}.
+- The other commands print text only.
+- Errors go to stderr.
+
+Exit code 0 is success and 1 is any error. Also:
+
+- `auto watch task run` exits with the task's own exit code.
+- `auto watch health` exits 1 when there is any issue, and `auto watch doctor` when any check is `fail`.
+- `auto watch task list` and `auto watch trigger list` exit 1 when an entry is invalid, after listing the valid ones.
+
+## Commands
+
+{{.Commands}}

@@ -114,15 +114,19 @@ func newTaskUnquarantineCmd(application *app.App) *cobra.Command {
 	var textOutput bool
 	cmd := &cobra.Command{
 		Use:   "unquarantine <project> <task>",
-		Short: "Lift a TaskDef's quarantine and clear its failure streak",
-		Long: `Lift the quarantine on a TaskDef and clear its failure streak, so its Triggers
-dispatch it again from the next tick (no daemon restart needed).
+		Short: "Let a quarantined task fire again, and clear its failure count",
+		Long: `Let a quarantined task fire again and clear its failure count. Its triggers
+start it from the next check, within a minute; no daemon restart. Works from any
+folder.
 
-A TaskDef is quarantined after quarantine_after_failures consecutive failed
-runs (global watch setting, default 8). See which are quarantined with
-"auto watch health" or "auto watch task list". Clearing a TaskDef that is only
-backing off, or has no failures at all, succeeds and reports what it found.`,
-		Args: cobra.ExactArgs(2),
+A task is quarantined after quarantine_after_failures failed runs of its own
+since its last success (machine-wide setting, default 8). See which are with
+"auto watch health" or "auto watch task list". A successful run, or an edit to
+the task's command, prompt, readonly or writable, lifts it too. Clearing a task
+that is only waiting after a failure, or has no failures at all, succeeds and
+reports what it found.`,
+		Example: `  auto watch task unquarantine my-project triage-prs`,
+		Args:    cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			projectID := config.NormalizeID(args[0])
 			taskID := config.NormalizeID(args[1])
@@ -184,7 +188,7 @@ backing off, or has no failures at all, succeeds and reports what it found.`,
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&textOutput, "text", false, "output human-readable text instead of JSON")
+	cmd.Flags().BoolVar(&textOutput, "text", false, "output text instead of JSON")
 	return cmd
 }
 

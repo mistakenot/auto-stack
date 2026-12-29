@@ -11,6 +11,13 @@ import (
 
 var simplePattern = regexp.MustCompile(`^(\d+)([smhdw])$`)
 
+// Formats describes what ParseSince accepts, for help and error text.
+const Formats = "a duration back from now (30m, 24h, 7d, 2w), a UTC date (2026-01-31) or a timestamp (2026-01-31T09:00:00Z)"
+
+func invalidSince(value string) error {
+	return fmt.Errorf("invalid since value %q; use %s", value, Formats)
+}
+
 func ParseSince(now time.Time, value string) (time.Time, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -27,11 +34,11 @@ func ParseSince(now time.Time, value string) (time.Time, error) {
 		if ts, err := time.Parse("2006-01-02", value); err == nil {
 			return ts, nil
 		}
-		return time.Time{}, fmt.Errorf("invalid since value %q", value)
+		return time.Time{}, invalidSince(value)
 	}
 	count, err := strconv.Atoi(matches[1])
 	if err != nil {
-		return time.Time{}, fmt.Errorf("invalid since value %q", value)
+		return time.Time{}, invalidSince(value)
 	}
 	unit := matches[2]
 	multiplier := time.Second

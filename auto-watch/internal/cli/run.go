@@ -28,15 +28,7 @@ var validRunStates = []string{
 	string(model.RunFailed),
 }
 
-var validFailureReasons = []string{
-	"cancelled",
-	"exit_nonzero",
-	"exit_unrecorded",
-	"session_lost",
-	"timed_out",
-	"start_failed",
-	"backend_unavailable",
-}
+var validFailureReasons = daemon.FailureReasons
 
 // runTimeLayout is the UTC, second-precision timestamp format used throughout
 // the run resource's JSON and text output.
@@ -107,7 +99,9 @@ type runJSON struct {
 func newRunCmd(application *app.App) *cobra.Command {
 	runCmd := &cobra.Command{
 		Use:   "run",
-		Short: "Inspect runs (JSON by default; use --text for a table/record)",
+		Short: "Look at past and current runs",
+		Long: `Look at past and current runs, in every project. Runs are kept for 7 days after
+they end (auto watch start --retention-days). JSON by default; --text for text.`,
 	}
 	runCmd.AddCommand(
 		newRunListCmd(application),
@@ -129,6 +123,14 @@ func newRunListCmd(application *app.App) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List runs, newest first (JSON by default)",
+		Long: `List runs, newest first, across all projects. Filters combine. A run started
+with "auto watch task run" is not recorded, so it is not here.
+
+Each row has the run's id, project, trigger, task, state, failure_reason,
+exit_code and times, and agent_session_id for a Claude run. For the error and
+output use "auto watch run get <id>".`,
+		Example: `  auto watch run list --state failed --since 7d
+  auto watch run list --project my-project --task triage-prs --text`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			filter := &store.RunListFilter{
 				State:     config.NormalizeID(stateF),
@@ -176,13 +178,13 @@ func newRunListCmd(application *app.App) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&textOutput, "text", false, "print a human-readable table instead of JSON")
-	cmd.Flags().StringVar(&stateF, "state", "", "filter by run state")
-	cmd.Flags().StringVar(&taskF, "task", "", "filter by task id")
-	cmd.Flags().StringVar(&triggerF, "trigger", "", "filter by trigger id")
-	cmd.Flags().StringVar(&projectF, "project", "", "filter by project id")
-	cmd.Flags().StringVar(&reasonF, "reason", "", "filter by failure reason")
-	cmd.Flags().StringVar(&sinceF, "since", "", "only runs started since the given duration or timestamp")
+	cmd.Flags().BoolVar(&textOutput, "text", false, "output a text table instead of JSON")
+	cmd.Flags().StringVar(&stateF, "state", "", "only runs in this state: "+strings.Join(validRunStates, ", "))
+	cmd.Flags().StringVar(&taskF, "task", "", "only runs of this task id")
+	cmd.Flags().StringVar(&triggerF, "trigger", "", "only runs fired by this trigger id")
+	cmd.Flags().StringVar(&projectF, "project", "", "only runs in this project id (default: all projects)")
+	cmd.Flags().StringVar(&reasonF, "reason", "", "only runs that failed for this reason: "+strings.Join(validFailureReasons, ", "))
+	cmd.Flags().StringVar(&sinceF, "since", "", "only runs started since then: "+timeparse.Formats)
 	return cmd
 }
 
@@ -190,12 +192,23 @@ func newRunGetCmd() *cobra.Command {
 	var textOutput bool
 	cmd := &cobra.Command{
 		Use:   "get <id>",
-		Short: "Show a single run in full (JSON by default)",
-		Args:  cobra.ExactArgs(1),
+		Short: "Show everything about one run (JSON by default)",
+		Long: `Show everything about one run: state, failure_reason, error_message, exit code,
+times, where its files are, whether it was readonly, and the end of its output
+(output_tail; the whole of it is in the file at output_path).
+
+With --text a failed run also gets next_step: what to do about its reason. The
+same advice for every reason is in "auto watch docs".
+
+For a Claude run, agent_session_id names the full transcript:
+  find ~/.claude/projects -name "<agent_session_id>.jsonl"`,
+		Example: `  auto watch run get 1234
+  auto watch run get 1234 --text`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := strconv.ParseInt(strings.TrimSpace(args[0]), 10, 64)
 			if err != nil {
-				return &ExitError{Code: 1, Err: fmt.Errorf("invalid run id %q", args[0])}
+				return &ExitError{Code: 1, Err: fmt.Errorf("invalid run id %q; a run id is a number, list them with: auto watch run list", args[0])}
 			}
 			db, err := openStore(cmd.Context())
 			if err != nil {
@@ -229,7 +242,7 @@ func newRunGetCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&textOutput, "text", false, "print a human-readable record instead of JSON")
+	cmd.Flags().BoolVar(&textOutput, "text", false, "output text instead of JSON")
 	return cmd
 }
 
@@ -374,8 +387,13 @@ func writeRunGetText(w interface{ Write([]byte) (int, error) }, run *runJSON) {
 		{"readonly", readonly},
 		{"writable", writable},
 		{"error_message", run.ErrorMessage},
-		{"output_tail", run.OutputTail},
 	}
+	if run.FailureReason != nil {
+		if help, ok := failureReasonHelp[*run.FailureReason]; ok {
+			fields = append(fields, [2]string{"next_step", help.Next})
+		}
+	}
+	fields = append(fields, [2]string{"output_tail", run.OutputTail})
 	for _, f := range fields {
 		fmt.Fprintf(w, "%s: %s\n", f[0], f[1])
 	}

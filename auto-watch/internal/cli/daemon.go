@@ -13,7 +13,10 @@ import (
 func newDaemonCmd(application *app.App) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "daemon",
-		Short: "Manage the autowatch systemd service",
+		Short: "Install the daemon as a background service, restart it, or show its state",
+		Long: `Install the daemon as a background service (systemd, Linux), restart it, or show
+the state of the service. Without --system every command here acts on your own
+user's service and needs no sudo.`,
 	}
 	cmd.AddCommand(
 		newDaemonInstallCmd(application),
@@ -28,8 +31,23 @@ func newDaemonInstallCmd(application *app.App) *cobra.Command {
 	var system bool
 	cmd := &cobra.Command{
 		Use:   "install",
-		Short: "Install or update the systemd unit for autowatch",
-		Args:  cobra.NoArgs,
+		Short: "Install the background service, or update it",
+		Long: `Install the daemon as a background service for this user, and start it. No sudo.
+Safe to repeat. It writes ~/.config/systemd/user/autowatch.service. If the
+service was already running and an option changed, run "auto watch daemon
+restart" to apply it.
+
+Runs get the service's PATH, not your shell's. If tasks need programs from other
+folders, set --path-env.
+
+It also asks the system to keep the service running after you log out, and warns
+if that is refused.`,
+		Example: `  auto watch daemon install
+  auto watch daemon install --path-env "$HOME/.local/bin:$HOME/go/bin:/usr/local/bin:/usr/bin:/bin"
+
+  # See what it would do
+  auto watch daemon install --dry-run`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.Scope = scopeFor(system)
 			manager := daemoninstall.NewManager(application.Runner)
@@ -68,6 +86,9 @@ func newDaemonInstallCmd(application *app.App) *cobra.Command {
 			if len(result.CompletedActions) > 0 {
 				fmt.Fprintf(cmd.OutOrStdout(), "systemctl actions: %s\n", strings.Join(result.CompletedActions, ", "))
 			}
+			for _, warning := range result.Warnings {
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warning)
+			}
 			fmt.Fprintln(cmd.OutOrStdout(), "next:")
 			fmt.Fprintf(cmd.OutOrStdout(), "%s\n", statusHint(opts.Scope, result.Spec.ServiceName))
 			fmt.Fprintf(cmd.OutOrStdout(), "%s\n", journalHint(opts.Scope, result.Spec.ServiceName))
@@ -76,17 +97,17 @@ func newDaemonInstallCmd(application *app.App) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&opts.ServiceName, "service-name", "", "service name to install, with or without .service suffix")
-	cmd.Flags().StringVar(&opts.RuntimeUser, "user", "", "runtime user for the service")
-	cmd.Flags().StringVar(&opts.HomeDir, "home", "", "home directory for the runtime user")
-	cmd.Flags().StringVar(&opts.WorkingDir, "working-dir", "", "working directory for the service")
-	cmd.Flags().StringVar(&opts.BinPath, "bin", "", "absolute path to the auto binary")
-	cmd.Flags().StringVar(&opts.PathEnv, "path-env", "", "PATH environment for the service")
-	cmd.Flags().BoolVar(&system, "system", false, "install a system-level unit (/etc/systemd/system, requires root); default is a no-sudo user unit")
-	cmd.Flags().BoolVar(&opts.Enable, "enable", true, "enable the service at boot (use --enable=false to opt out)")
-	cmd.Flags().BoolVar(&opts.Start, "start", true, "start the service after installation (use --start=false to opt out)")
-	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "show the rendered unit and planned actions without writing")
-	cmd.Flags().BoolVar(&opts.PrintUnit, "print-unit", false, "print the rendered unit and exit")
+	cmd.Flags().StringVar(&opts.ServiceName, "service-name", "", "name of the service (default autowatch)")
+	cmd.Flags().StringVar(&opts.RuntimeUser, "user", "", "user the service runs as; not root (default: you)")
+	cmd.Flags().StringVar(&opts.HomeDir, "home", "", "that user's home folder, which holds ~/.auto (default: from the system)")
+	cmd.Flags().StringVar(&opts.WorkingDir, "working-dir", "", "folder the service starts in (default: the home folder)")
+	cmd.Flags().StringVar(&opts.BinPath, "bin", "", "absolute path of the auto binary (default ~/.local/bin/auto)")
+	cmd.Flags().StringVar(&opts.PathEnv, "path-env", "", "PATH for the service and its runs (default ~/.local/bin:/usr/local/bin:/usr/bin:/bin)")
+	cmd.Flags().BoolVar(&system, "system", false, "install for the whole machine, in /etc/systemd/system; needs root. For machines with no login session")
+	cmd.Flags().BoolVar(&opts.Enable, "enable", true, "start the service at boot; --enable=false to not")
+	cmd.Flags().BoolVar(&opts.Start, "start", true, "start the service now; --start=false to not")
+	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "show the service file and what would be done, and change nothing")
+	cmd.Flags().BoolVar(&opts.PrintUnit, "print-unit", false, "print only the service file, and change nothing")
 	cmd.MarkFlagsMutuallyExclusive("dry-run", "print-unit")
 	return cmd
 }
@@ -96,8 +117,15 @@ func newDaemonRestartCmd(application *app.App) *cobra.Command {
 	var system bool
 	cmd := &cobra.Command{
 		Use:   "restart",
-		Short: "Try-restart the installed autowatch systemd service",
-		Args:  cobra.NoArgs,
+		Short: "Restart the background service",
+		Long: `Restart the background service. Needed after you change
+~/.auto/watch/settings.json; not after a change to project.json. Fails if the
+service is not running.
+
+Under tmux this can end runs in progress: a tmux server the daemon started stops
+with it. Those runs fail with the reason session_lost.`,
+		Example: `  auto watch daemon restart`,
+		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.Scope = scopeFor(system)
 			manager := daemoninstall.NewManager(application.Runner)
@@ -112,8 +140,8 @@ func newDaemonRestartCmd(application *app.App) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&opts.ServiceName, "service-name", "", "service name to restart, with or without .service suffix")
-	cmd.Flags().BoolVar(&system, "system", false, "target the system-level unit; default is the user unit")
+	cmd.Flags().StringVar(&opts.ServiceName, "service-name", "", "name of the service (default autowatch)")
+	cmd.Flags().BoolVar(&system, "system", false, "act on the service installed with --system")
 	return cmd
 }
 
@@ -123,8 +151,11 @@ func newDaemonStatusCmd(application *app.App) *cobra.Command {
 	var system bool
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show installed and runtime state for the autowatch systemd service",
-		Args:  cobra.NoArgs,
+		Short: "Show whether the background service is installed and running",
+		Long: `Show whether the background service is installed, enabled and running, and what
+the daemon reports about itself. For a daemon started by hand with
+"auto watch start", use "auto watch status".`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.Scope = scopeFor(system)
 			manager := daemoninstall.NewManager(application.Runner)
@@ -172,9 +203,9 @@ func newDaemonStatusCmd(application *app.App) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&opts.ServiceName, "service-name", "", "service name to inspect, with or without .service suffix")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON")
-	cmd.Flags().BoolVar(&system, "system", false, "inspect the system-level unit; default is the user unit")
+	cmd.Flags().StringVar(&opts.ServiceName, "service-name", "", "name of the service (default autowatch)")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON instead of text")
+	cmd.Flags().BoolVar(&system, "system", false, "show the service installed with --system")
 	return cmd
 }
 

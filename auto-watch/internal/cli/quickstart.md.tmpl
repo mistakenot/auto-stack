@@ -1,0 +1,93 @@
+# auto watch quickstart
+
+Runs Claude agents and shell commands for this repo on a schedule, or when files appear.
+A task says what to run. A trigger says when, and lists the tasks it fires.
+
+## 1. Set up once
+
+```bash
+auto watch init              # register this repo
+auto watch daemon install    # background service, no sudo
+auto watch doctor            # fix anything marked fail
+```
+
+## 2. Pick how it runs
+
+| The agent will | Use |
+|---|---|
+| only read the repo | `--claude "..." --readonly` |
+| read it, and write to a few folders | `--claude "..." --readonly --writable docs/reports` |
+| change code, commit or open a PR | `--claude "..."` (gets its own worktree) |
+| no agent, just a command | `--bash "..."` (runs in the main checkout, can write) |
+
+A read-only agent runs in the main checkout. It sees this repo's CLAUDE.md and skills, and can use Bash, MCP servers, `gh` and the network. It cannot commit, and files it writes to a `--writable` folder stay uncommitted. Some tools write even to read: beads (`br`) needs `--writable .beads`. Linux only, and the main checkout must be on its default branch.
+
+## 3. Create, test, schedule
+
+```bash
+auto watch task create --id triage-prs --claude "/triage-prs" --readonly --timeout 30m
+auto watch task run --id triage-prs      # runs it now, in this terminal
+auto watch trigger create --id weekday-mornings --cron "0 9 * * 1-5"
+auto watch trigger add-task --trigger weekday-mornings --task triage-prs
+```
+
+Cron uses this machine's local time. Changes apply within a minute; no restart.
+
+Nobody is there to answer the agent, so its prompt must say what to do when unsure, and where to put the result (a PR comment, a bead, a file). Otherwise the result is only in the run's output, deleted after {{.RetentionDays}} days.
+
+## 4. Check it ran
+
+```bash
+auto watch run list --task triage-prs --since 24h
+auto watch run get <id>
+```
+
+`task run` is not recorded, so only scheduled runs show here.
+
+## 5. When it fails
+
+```bash
+auto watch run list --state failed --since 7d
+auto watch run get <id>      # failure_reason, error_message, end of the output, agent_session_id
+auto watch task list         # is it failing or quarantined?
+```
+
+- What each `failure_reason` means and what to do: `auto watch docs`, or `auto watch run get <id> --text`.
+- After a failure the task waits before it can fire again: 1 minute, then 2, 4, up to 64. After {{.QuarantineAfter}} failed runs with no success in between it is quarantined and stops firing. Fix it, then: `auto watch task unquarantine <project> <task>`.
+- Works with `task run` but not on schedule? The daemon has its own PATH and environment, not your shell's.
+- No run at all? `auto watch status` (is the daemon on?), then `auto watch logs --since 1h`.
+
+## 6. Change, pause, remove
+
+```bash
+# Change a task: create replaces it whole, so repeat every option you want to keep
+auto watch task create --id triage-prs --claude "/triage-prs" --readonly --timeout 1h
+# Change a schedule: the trigger keeps its tasks
+auto watch trigger create --id weekday-mornings --cron "30 8 * * 1-5"
+
+# Pause, then resume
+auto watch trigger remove-task --trigger weekday-mornings --task triage-prs
+auto watch trigger add-task --trigger weekday-mornings --task triage-prs
+
+# Remove: the trigger first
+auto watch trigger remove --id weekday-mornings
+auto watch task remove --id triage-prs
+```
+
+There is no pause switch: unlinking the task is how to pause it. If it was the trigger's only task, `auto watch health` reports `trigger_without_tasks` and exits 1 until you link one again.
+
+Or edit `.auto/watch/project.json`, then check it with `auto watch doctor`:
+
+```json
+{
+  "id": "my-project",
+  "tasks": {
+    "triage-prs": { "type": "claude", "prompt": "/triage-prs", "readonly": true, "timeout": "30m" }
+  },
+  "triggers": {
+    "weekday-mornings": { "type": "cron", "when": "0 9 * * 1-5", "tasks": ["triage-prs"] }
+  }
+}
+```
+
+File triggers, machine-wide settings, every field and every command: `auto watch docs`.

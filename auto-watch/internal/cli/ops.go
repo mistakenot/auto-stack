@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,7 +45,18 @@ func newStartCmd(application *app.App) *cobra.Command {
 	var retentionDays int
 	cmd := &cobra.Command{
 		Use:   "start",
-		Short: "Start the autowatch daemon",
+		Short: "Run the daemon in this terminal",
+		Long: `Run the daemon in this terminal until you stop it. For normal use install it as
+a service with "auto watch daemon install". Only one daemon can run per user.
+
+It checks every registered project once a minute, and reads each project.json
+again every time. It reads ~/.auto/watch/settings.json only at start, so restart
+it after changing that file. An invalid settings.json stops the start; an
+invalid project.json is a warning.
+
+It prints each event as it happens. "auto watch logs" shows them later.`,
+		Example: `  auto watch start
+  auto watch start --retention-days 30`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := config.EnsureGlobalDirs(); err != nil {
 				return &ExitError{Code: 1, Err: err}
@@ -168,13 +180,13 @@ func newStartCmd(application *app.App) *cobra.Command {
 			// Bind both listeners before entering the run loop (fail fast).
 			rpcLn, lnErr := transport.Listen(rpcAddr)
 			if lnErr != nil {
-				return &ExitError{Code: 1, Err: fmt.Errorf("bind RPC listener: %w", lnErr)}
+				return &ExitError{Code: 1, Err: fmt.Errorf("bind RPC listener on %s: %w; stop what is using it, or pass another address with --rpc-addr", rpcAddr, lnErr)}
 			}
 			defer func() { _ = rpcLn.Close() }()
 
 			hookLn, hlErr := net.Listen("tcp", hookAddr)
 			if hlErr != nil {
-				return &ExitError{Code: 1, Err: fmt.Errorf("bind hook listener: %w", hlErr)}
+				return &ExitError{Code: 1, Err: fmt.Errorf("bind hook listener on %s: %w; stop what is using it, or pass another address with --hook-addr", hookAddr, hlErr)}
 			}
 			defer func() { _ = hookLn.Close() }()
 
@@ -265,13 +277,13 @@ func newStartCmd(application *app.App) *cobra.Command {
 			}
 		},
 	}
-	cmd.Flags().BoolVar(&once, "once", false, "run one daemon tick then exit")
+	cmd.Flags().BoolVar(&once, "once", false, "run one check then exit")
 	_ = cmd.Flags().MarkHidden("once")
-	cmd.Flags().StringVar(&rpcAddr, "rpc-addr", "", "RPC listener address (unix:///path or tcp://host:port; default unix socket in watch dir)")
-	cmd.Flags().StringVar(&readyFile, "ready-file", "", "write {\"addr\":...,\"hookAddr\":...} to this file when listeners are bound")
-	cmd.Flags().StringVar(&hookAddr, "hook-addr", "127.0.0.1:7787", "HTTP hook-ingest listener address")
-	cmd.Flags().BoolVar(&ctlEvents, "ctl-events", false, "emit ctl.* control-plane events to the bus")
-	cmd.Flags().IntVar(&retentionDays, "retention-days", 7, "retention window in days for events and terminal runs before pruning")
+	cmd.Flags().StringVar(&rpcAddr, "rpc-addr", "", "address for other auto tools to connect to: unix:///path or tcp://host:port (default unix://~/.auto/watch/rpc.sock)")
+	cmd.Flags().StringVar(&readyFile, "ready-file", "", "write the addresses in use to this `file`, as JSON (addr, hookAddr), once it accepts connections")
+	cmd.Flags().StringVar(&hookAddr, "hook-addr", doctor.DefaultHookAddr, "host:port that receives events from agent hooks")
+	cmd.Flags().BoolVar(&ctlEvents, "ctl-events", false, "also send connected tools the daemon's own ctl.* events")
+	cmd.Flags().IntVar(&retentionDays, "retention-days", daemon.DefaultRetentionDays, "delete finished runs, their files and events after this many days")
 	return cmd
 }
 
@@ -282,9 +294,19 @@ func newDoctorCmd(application *app.App) *cobra.Command {
 	var invariants bool
 	cmd := &cobra.Command{
 		Use:   "doctor",
-		Short: "Check prerequisites, start blockers and daemon liveness, with ops stats",
-		Long: "Quick, read-only check of everything that stops `auto watch start`, of whether the daemon is running and ticking, " +
-			"and a stats block. Exits non-zero when any check is fail; stats never fail the command.",
+		Short: "Check that auto watch is set up properly",
+		Long: `Check that auto watch is set up properly: tmux, claude and git, the settings,
+this repo's project.json, everything that would stop the daemon from starting,
+and whether it is running. Read-only and quick. Each check is ok, warn, fail or
+unknown, with what to do about it. Exits 1 when any check is fail. The stats at
+the end never fail the command.
+
+Run it in the repo after you edit .auto/watch/project.json by hand: the
+project_config check lists every invalid field at once. The watch_settings check
+does the same for ~/.auto/watch/settings.json.
+
+Which command to use: status says whether the daemon is on, health whether
+anything is failing, doctor whether it is set up properly.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if invariants {
@@ -315,10 +337,10 @@ func newDoctorCmd(application *app.App) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON")
-	cmd.Flags().StringVar(&hookAddr, "hook-addr", "", "hook-ingest address the daemon is started with (default: the installed unit's, else "+doctor.DefaultHookAddr+")")
-	cmd.Flags().StringVar(&rpcAddr, "rpc-addr", "", "RPC address the daemon is started with (default: the installed unit's, else the unix socket in the watch dir)")
-	cmd.Flags().BoolVar(&invariants, "invariants", false, "instead of the quick checks, compare the store with live sessions, worktrees and run dirs; JSON on stdout, non-zero exit on any violation")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON instead of text")
+	cmd.Flags().StringVar(&hookAddr, "hook-addr", "", "--hook-addr the daemon is started with (default: the installed service's, else "+doctor.DefaultHookAddr+")")
+	cmd.Flags().StringVar(&rpcAddr, "rpc-addr", "", "--rpc-addr the daemon is started with (default: the installed service's, else the socket in ~/.auto/watch)")
+	cmd.Flags().BoolVar(&invariants, "invariants", false, "instead of the quick checks, compare the recorded runs with the sessions, worktrees and run folders that exist; always JSON, exits 1 on any mismatch")
 	cmd.MarkFlagsMutuallyExclusive("invariants", "hook-addr")
 	cmd.MarkFlagsMutuallyExclusive("invariants", "rpc-addr")
 	return cmd
@@ -445,6 +467,9 @@ func writeDoctorStats(w io.Writer, stats *doctor.Stats) {
 	}
 }
 
+// eventLevels is every level a Watch Event is logged at.
+var eventLevels = []string{"info", "warn", "error"}
+
 func newLogsCmd(application *app.App) *cobra.Command {
 	var limit int
 	var projectID string
@@ -454,13 +479,27 @@ func newLogsCmd(application *app.App) *cobra.Command {
 	var jsonOutput bool
 	cmd := &cobra.Command{
 		Use:   "logs",
-		Short: "Query autowatch event logs",
+		Short: "Show what the daemon decided and did",
+		Long: `Show what the daemon decided and did: runs started and finished, fires skipped
+and why, invalid config, warnings. Newest first, across all projects. Filters
+combine. For what a run printed, use "auto watch run get".
+
+Events that explain a missing run: task_skipped_dedup (the last one was still
+going), task_backoff (waiting after a failure), task_quarantined, config_warning
+(invalid task or project), trigger_invalid. A cron that is not due, or whose
+branch has not changed, logs nothing.`,
+		Example: `  auto watch logs --since 1h
+  auto watch logs --project my-project --task triage-prs --level error`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			db, err := openStore(cmd.Context())
 			if err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
 			defer func() { _ = db.Close() }()
+			level = config.NormalizeID(level)
+			if level != "" && !slices.Contains(eventLevels, level) {
+				return &ExitError{Code: 1, Err: fmt.Errorf("invalid --level %q; valid values: %s", level, strings.Join(eventLevels, ", "))}
+			}
 			var sinceTime *time.Time
 			if since != "" {
 				parsed, err := timeparse.ParseSince(nowUTC(application.Now), since)
@@ -491,12 +530,12 @@ func newLogsCmd(application *app.App) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().IntVarP(&limit, "n", "n", 50, "number of log rows to return")
-	cmd.Flags().StringVar(&projectID, "project", "", "filter by project id")
-	cmd.Flags().StringVar(&taskID, "task", "", "filter by task id")
-	cmd.Flags().StringVar(&level, "level", "", "filter by log level")
-	cmd.Flags().StringVar(&since, "since", "", "return rows since the given duration or timestamp")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON")
+	cmd.Flags().IntVarP(&limit, "n", "n", 50, "most events to show")
+	cmd.Flags().StringVar(&projectID, "project", "", "only events of this project id (default: all projects)")
+	cmd.Flags().StringVar(&taskID, "task", "", "only events of this task id")
+	cmd.Flags().StringVar(&level, "level", "", "only events at exactly this level: "+strings.Join(eventLevels, ", "))
+	cmd.Flags().StringVar(&since, "since", "", "only events since then: "+timeparse.Formats)
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON instead of text")
 	return cmd
 }
 
@@ -504,7 +543,10 @@ func newStatusCmd(application *app.App) *cobra.Command {
 	var jsonOutput bool
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show daemon and project status",
+		Short: "Show whether the daemon is running and what it serves",
+		Long: `Show whether the daemon is running, the registered projects with their trigger
+counts, how many runs there were in the last 24 hours by state, and how many
+health issues there are.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			settingsPath, err := config.ProjectsPath()
 			if err != nil {
@@ -515,7 +557,7 @@ func newStatusCmd(application *app.App) *cobra.Command {
 				return &ExitError{Code: 1, Err: err}
 			}
 			if errs := config.ValidateGlobalConfig(settings); len(errs) > 0 {
-				return &ExitError{Code: 1, Err: fmt.Errorf("global settings are invalid: %s", errs[0].Message)}
+				return &ExitError{Code: 1, Err: fmt.Errorf("the project registry %s is invalid; edit it to fix:\n%s", settingsPath, textout.FormatValidationErrors(errs))}
 			}
 			lockPath, err := config.LockPath()
 			if err != nil {
@@ -579,7 +621,7 @@ func newStatusCmd(application *app.App) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON instead of text")
 	return cmd
 }
 
@@ -587,7 +629,11 @@ func newHealthCmd(application *app.App) *cobra.Command {
 	var jsonOutput bool
 	cmd := &cobra.Command{
 		Use:   "health",
-		Short: "Show runtime health warnings",
+		Short: "Show problems that need attention; exits 1 if there are any",
+		Long: `Show problems that need attention, in every project: a daemon that stopped
+checking, quarantined tasks, tasks that failed 3 or more times in 24 hours,
+stuck runs, triggers with no tasks, low disk space. Exits 1 if there are any.
+"auto watch docs" explains each type.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			db, err := openStore(cmd.Context())
 			if err != nil {
@@ -615,7 +661,7 @@ func newHealthCmd(application *app.App) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output JSON instead of text")
 	return cmd
 }
 
@@ -623,7 +669,18 @@ func newCleanCmd(application *app.App) *cobra.Command {
 	var force bool
 	cmd := &cobra.Command{
 		Use:   "clean",
-		Short: "Remove expired autowatch worktrees",
+		Short: "Remove old worktrees and expired runs now",
+		Long: `Do now the clean-up the daemon does at every check, in every project: remove the
+worktrees of runs that ended over 24 hours ago, and delete runs and events older
+than 7 days. A worktree with uncommitted changes is kept.
+
+--force first stops every run in progress, in every project, and marks it failed
+with the reason cancelled. Their worktrees go too, unless they hold uncommitted
+changes.`,
+		Example: `  auto watch clean
+
+  # Stops every run on this machine
+  auto watch clean --force`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			db, err := openStore(cmd.Context())
 			if err != nil {
@@ -647,7 +704,7 @@ func newCleanCmd(application *app.App) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&force, "force", false, "kill active sessions and remove their worktrees too")
+	cmd.Flags().BoolVar(&force, "force", false, "first stop every run in progress, in every project")
 	return cmd
 }
 
