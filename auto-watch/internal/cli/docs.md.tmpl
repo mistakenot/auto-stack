@@ -115,7 +115,7 @@ There is no pause switch. Unlink the task from its triggers (`auto watch trigger
 
 That does not stop a run already going. Only `auto watch clean --force` does, and it stops every run in every project.
 
-To take a repo off `auto watch` altogether, delete its entry in `~/.auto/projects.json` (no command does this; other auto tools read the file too), then its `.auto/watch` folder.
+To take a repo off `auto watch` altogether, delete its entry in `~/.auto/projects.json` (no command does this; other auto tools read it too), then its `.auto/watch/project.json`. Check `.auto/watch/worktrees/` before you delete it: it can hold an active run or uncommitted work.
 
 ## Failure reasons
 
