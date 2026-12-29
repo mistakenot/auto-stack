@@ -1,5 +1,5 @@
 ---
-hash: "f8d55f5d"
+hash: "145f541e"
 id: "50e72364"
 read_when: "planning autowatch CLI surface and task scheduling behavior"
 summary: "V1 requirements for autowatch — a cron-driven daemon that monitors repositories and launches bash or Claude Code tasks in response."
@@ -141,6 +141,10 @@ A `readonly` run starts only when all of these hold. Otherwise it fails with the
 
 `auto watch run get` shows `readonly` and `writable` for each run.
 
+`auto watch run get` also shows `startup`, what each daemon-started `claude` run reported it started with: `claude_version`, `cwd`, the name and connection status of each MCP server, and the number of `skills`. It is there while the run is still going, and after a run that failed or was stopped. It is `null` when Claude never got far enough to report it. A failed MCP server does not fail the run. `pending` means the server was still connecting when Claude started.
+
+The messages of such a run go to `claude-stream.jsonl` in the run dir as they happen, readable by the user only, and are deleted with the run dir. The final answer reaches `output.log` only when the daemon ends the run, and never shows in the Backend's window.
+
 Rules, each reported as a structured validation error:
 - `readonly` is only for `claude` tasks (`readonly_requires_claude`), and `writable` is only valid with `readonly` (`writable_requires_readonly`).
 - Each `writable` entry is a folder relative to the repo root in its normalised form (`docs`, not `./docs` or `docs/`), with no glob characters (`* ? [ ] { } \`). After resolving symlinks it must be inside the repo, and not the repo root, `.git` or anything under it (`invalid_writable`). An entry may appear only once (`duplicate_writable`).
@@ -245,7 +249,7 @@ auto watch task run --id run-etl
 ```
 
 For `bash` tasks: executes the command in the project directory, streams output.
-For `claude` tasks: creates a worktree, starts Claude Code, blocks until complete. A `readonly` task runs in the project directory instead, with the same checks and the same read-only launcher as a scheduled run. The task definition is validated first. The command exits with the task's own exit code. The run is not recorded, its `timeout` and `backend` are not used, and its worktree is removed as soon as it ends.
+For `claude` tasks: creates a worktree, starts Claude Code, blocks until complete. A `readonly` task runs in the project directory instead, with the same checks and the same read-only launcher as a scheduled run. The task definition is validated first. The command exits with the task's own exit code. The run is not recorded (no run, no `claude-stream.jsonl`, no `startup`), Claude prints plain text, and its `timeout` and `backend` are not used, and its worktree is removed as soon as it ends.
 
 ### `auto watch task list`
 

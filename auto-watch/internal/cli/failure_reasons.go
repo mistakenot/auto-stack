@@ -11,14 +11,14 @@ type reasonHelp struct {
 var failureReasonHelp = map[string]reasonHelp{
 	"exit_nonzero": {
 		Meaning: "The command or Claude exited with an error.",
-		Next:    "Read output_tail, then the file at output_path. For a Claude run, read its transcript too.",
+		Next:    "Read output_tail, then the file at output_path. For a Claude run, claude-stream.jsonl shows what it did, and startup whether an MCP server failed.",
 	},
 	"timed_out": {
 		Meaning: "Still going at its timeout, so it was stopped.",
-		Next:    "Raise the task's timeout, or give it less to do.",
+		Next:    "For a Claude run, claude-stream.jsonl shows what it was doing. Raise the task's timeout, or give it less to do.",
 	},
 	"start_failed": {
-		Meaning: "It never started: a git, worktree or backend problem. For a readonly task also: the main checkout is not on its default branch, a writable folder is missing, or this machine cannot run readonly tasks.",
+		Meaning: "It never started: a git, worktree or backend problem. For a readonly task, also when a condition under Read-only tasks is not met.",
 		Next:    "error_message says which. Fix that; the task starts again by itself at a later fire.",
 	},
 	"session_lost": {
@@ -27,7 +27,7 @@ var failureReasonHelp = map[string]reasonHelp{
 	},
 	"exit_unrecorded": {
 		Meaning: "It ended, but its exit code could not be read.",
-		Next:    "Read the file at output_path to see how far it got, and check free disk space.",
+		Next:    "See how far it got at output_path, or in claude-stream.jsonl for a Claude run, and check free disk space.",
 	},
 	"backend_unavailable": {
 		Meaning: "The backend it ran on is not in this version of the daemon, so it could not be watched or stopped.",

@@ -117,6 +117,8 @@ A timeout is a `*gitx.TimeoutError` naming the command, the directory and the re
 
 For a claude run the daemon assigns the Session id itself (a random UUID) before `Start`, launches the agent with `claude --session-id <uuid>`, and stores the id in the `agent_session_id` column on the run (store schema v4), so a run row links to its Session on any Backend. It is shown as `agent_session_id` in `run list`, `run get` and the RPC run payload; bash runs and runs from before v4 have none (`null` in the CLI JSON).
 
+The daemon launches claude with `--output-format stream-json --verbose` and stdout redirected to `claude-stream.jsonl` in the run dir (`internal/runner/stream.go`; mode 0600, it holds tool output). `run get` reads `startup` (Claude version, cwd, MCP servers with status, skill count) from its `system/init` message, so a hung or killed run has it too. An MCP server that was still connecting at that moment stays `pending`. `output.log` gets only claude's stderr while the run is live; when the daemon ends the run it appends the final answer (`appendAnswer`), so `output_tail` and `error_message` read as before. Nothing sits between claude and the file, so the record cannot block a run or change its exit code; if the file cannot be created the run goes ahead as plain text with `startup: null`. Copy only named facts out of the init message, never the message itself. `auto watch task run` has no run dir and keeps claude's plain text output.
+
 ## Crash-safe worker start
 
 A run's start records **intent before effect**, so a daemon crash or a failed store write mid-start never leaves a session or a worktree that no run row points at.
@@ -144,7 +146,7 @@ A cron Trigger is evaluated level-based, not on the exact minute: it is due when
 The `run` resource exposes stored runs. **JSON by default**, `--text` for a human-readable table/record.
 
 - `auto watch run list` — runs newest first; metadata rung (ids + the fields you scan first). Filters: `--state` (pending|running|completed|failed), `--task`, `--trigger`, `--project`, `--reason` (a failure reason, see below), and `--since` (duration like `30m`/`2h` or an ISO timestamp). `--state` and `--reason` validate against their closed vocabularies and fail fast listing the valid values.
-- `auto watch run get <id>` — one run, full fidelity: every stored field plus `binding{manager,target}`, `agent_session_id`, `runtime_dir`, `output_path`, `exit_path`, `deadline_at`, and a byte-capped `output_tail`. A missing id prints `run <id> not found — list runs with: auto watch run list` and exits non-zero.
+- `auto watch run get <id>` — one run, full fidelity: every stored field plus `binding{manager,target}`, `agent_session_id`, `runtime_dir`, `output_path`, `exit_path`, `deadline_at`, `startup`, and a byte-capped `output_tail`. A missing id prints `run <id> not found — list runs with: auto watch run list` and exits non-zero.
 
 **Failure reasons** (a failed run's `failure_reason`, the `--reason` filter values, and the `watch.task.failed` bus `reason`): `exit_nonzero`, `session_lost`, `timed_out`, `start_failed`, `exit_unrecorded`, `backend_unavailable`, `cancelled`.
 
@@ -226,11 +228,13 @@ Locks are out of scope: interactive Workers hold them with no run row. The timin
 ```bash
 auto watch run list --state failed        # find the failed run id
 auto watch run get <id>                    # inspect reason, exit_code, binding, output_tail
-# then read the full captured output:
+# then read the full captured output (for claude: its errors, then the final answer once the run has ended):
 cat "$(auto watch run get <id> | jq -r .output_path)"
+# claude runs: every message, also while the run is live
+tail -f "$(auto watch run get <id> | jq -r .runtime_dir)/claude-stream.jsonl"
 ```
 
-`auto watch run get <id> --text` also prints `next_step` for the failure reason. `run get` carries `output_tail` for a quick look and `output_path` for the full captured stdout/stderr; `failure_reason` and `exit_code` classify what went wrong.
+`auto watch run get <id> --text` also prints `next_step` for the failure reason. `run get` carries `output_tail` for a quick look and `output_path` for the full output; `failure_reason` and `exit_code` classify what went wrong.
 
 ## Fake GitHub for tests
 

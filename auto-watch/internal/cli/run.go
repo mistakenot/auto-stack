@@ -12,6 +12,7 @@ import (
 	"github.com/mistakenot/auto-watch/internal/config"
 	"github.com/mistakenot/auto-watch/internal/daemon"
 	"github.com/mistakenot/auto-watch/internal/model"
+	"github.com/mistakenot/auto-watch/internal/runner"
 	"github.com/mistakenot/auto-watch/internal/store"
 	"github.com/mistakenot/auto-watch/internal/textout"
 	"github.com/mistakenot/auto-watch/internal/timeparse"
@@ -94,6 +95,9 @@ type runJSON struct {
 	// missing or has been pruned.
 	Readonly *bool    `json:"readonly"`
 	Writable []string `json:"writable"`
+	// Startup is what claude reported it started with; null when that is not on
+	// record (see runner.ReadStartup).
+	Startup *runner.Startup `json:"startup"`
 }
 
 func newRunCmd(application *app.App) *cobra.Command {
@@ -197,11 +201,19 @@ func newRunGetCmd() *cobra.Command {
 times, where its files are, whether it was readonly, and the end of its output
 (output_tail; the whole of it is in the file at output_path).
 
-With --text a failed run also gets next_step: what to do about its reason. The
-same advice for every reason is in "auto watch docs".
+For a Claude run the daemon started:
+  - claude-stream.jsonl in runtime_dir has every message so far, one JSON object
+    a line. Use it to follow a live run or see what a failed one did.
+  - The output has only errors until the daemon ends the run; then the final
+    answer is added.
+  - startup is what Claude reported when it started: claude_version, cwd,
+    mcp_servers with their status (pending: still connecting at that moment, not
+    failed) and the number of skills. null if it never reported it.
+  - agent_session_id names Claude's own transcript:
+    find ~/.claude/projects -name "<agent_session_id>.jsonl"
 
-For a Claude run, agent_session_id names the full transcript:
-  find ~/.claude/projects -name "<agent_session_id>.jsonl"`,
+With --text a failed run also gets next_step: what to do about its reason. The
+same advice for every reason is in "auto watch docs".`,
 		Example: `  auto watch run get 1234
   auto watch run get 1234 --text`,
 		Args: cobra.ExactArgs(1),
@@ -231,6 +243,11 @@ For a Claude run, agent_session_id names the full transcript:
 			}
 			if found {
 				projection.setReadonly(meta)
+			}
+			// A record that cannot be read must not hide the rest of the run.
+			projection.Startup, err = runner.ReadStartup(run.RuntimeDir)
+			if err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: startup is not shown: %v\n", err)
 			}
 			if textOutput {
 				writeRunGetText(cmd.OutOrStdout(), &projection)
@@ -386,6 +403,7 @@ func writeRunGetText(w interface{ Write([]byte) (int, error) }, run *runJSON) {
 		{"worktree_path", strOrNull(run.WorktreePath)},
 		{"readonly", readonly},
 		{"writable", writable},
+		{"startup", startupText(run.Startup)},
 		{"error_message", run.ErrorMessage},
 	}
 	if run.FailureReason != nil {
@@ -397,6 +415,22 @@ func writeRunGetText(w interface{ Write([]byte) (int, error) }, run *runJSON) {
 	for _, f := range fields {
 		fmt.Fprintf(w, "%s: %s\n", f[0], f[1])
 	}
+}
+
+// startupText renders Startup on one line, each MCP server as name=status.
+func startupText(startup *runner.Startup) string {
+	if startup == nil {
+		return "null"
+	}
+	servers := "null"
+	if startup.MCPServers != nil {
+		parts := make([]string, 0, len(startup.MCPServers))
+		for _, server := range startup.MCPServers {
+			parts = append(parts, server.Name+"="+server.Status)
+		}
+		servers = "[" + strings.Join(parts, ", ") + "]"
+	}
+	return fmt.Sprintf("claude_version=%s cwd=%s skills=%s mcp_servers=%s", startup.ClaudeVersion, startup.Cwd, intPtrOrNull(startup.Skills), servers)
 }
 
 func strOrNull(s *string) string {

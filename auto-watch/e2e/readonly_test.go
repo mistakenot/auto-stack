@@ -87,6 +87,7 @@ func TestReadOnlyE2ERunCompletesInPrimaryCheckout(t *testing.T) {
 		t.Fatalf("cwd = %q, prompt %q; want the primary checkout %s on main", call.Cwd, call.Prompt, repo)
 	}
 	r.runGet()
+	r.wantStartup(repo)
 	if after := r.repoState(); after != before {
 		t.Fatalf("the repo changed:\n%s\nwas:\n%s", after, before)
 	}

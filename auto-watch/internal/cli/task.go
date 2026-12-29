@@ -251,7 +251,8 @@ func newTaskRunCmd(application *app.App) *cobra.Command {
 exit code. Use it to test a task before you schedule it. No daemon is needed.
 
 It differs from a scheduled run:
-  - It is not recorded, so "auto watch run list" does not show it.
+  - It is not recorded: "auto watch run list" does not show it, and Claude just
+    prints its final answer here.
   - The task's timeout and backend are not used.
   - It uses your shell's environment, not the daemon's: a task that works here
     can still miss a command or variable when scheduled.

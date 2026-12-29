@@ -13,6 +13,7 @@ import (
 	"github.com/mistakenot/auto-watch/internal/config"
 	"github.com/mistakenot/auto-watch/internal/daemon"
 	"github.com/mistakenot/auto-watch/internal/model"
+	"github.com/mistakenot/auto-watch/internal/runner"
 	"github.com/spf13/cobra"
 )
 
@@ -43,7 +44,7 @@ var taskFieldHelp = map[string]fieldHelp{
 	"command":  {"required for bash", "The shell command, run with `bash -lc`. Not allowed on a claude task.", "`\"auto etl run\"`"},
 	"prompt":   {"required for claude", "The prompt, or a skill to run. Not allowed on a bash task.", "`\"/triage-prs\"`"},
 	"backend":  {"`default_backend` in settings.json, else `" + model.DefaultBackend + "`", "A registered backend; see Backends below.", "`\"tmux\"`"},
-	"timeout":  {"`\"" + shortDuration(daemon.DefaultRunTimeout) + "\"`", "A duration above zero, in h, m and s. A run past it is stopped and fails with `timed_out`. A change applies to new runs only.", "`\"30m\"`"},
+	"timeout":  {"`\"" + shortDuration(daemon.DefaultRunTimeout) + "\"`", "A duration above zero, in h, m and s. At the first check past it a run is stopped and fails with `timed_out`. A change applies to new runs only.", "`\"30m\"`"},
 	"readonly": {"`false`", "Claude tasks only. Runs in the main checkout, which it cannot change; see Read-only tasks below.", "`true`"},
 	"writable": {"`[]`", "Only with `readonly`. Folders in the repo it may write to, written plainly (`docs`, not `./docs/`), no repeats. Not a file, a glob, `.git` or the repo root.", "`[\".beads\", \"docs/reports\"]`"},
 }
@@ -53,7 +54,7 @@ var triggerFieldHelp = map[string]fieldHelp{
 	"when":                   {"required for cron", "Minute, hour, day of month, month, day of week, in this machine's local time. Shortcuts such as `@daily` are not accepted.", "`\"0 9 * * 1-5\"`"},
 	"glob":                   {"required for file_created", "A path pattern from the repo root, with no leading `/` or `./`. `**` matches any depth.", "`\"docs/**/*.md\"`"},
 	"tasks":                  {"`[]`", "Ids of tasks in this file, no repeats. With none, the trigger does nothing.", "`[\"triage-prs\"]`"},
-	"onlyIfBranchHasChanged": {"not set", "cron only. A local branch: skip the fire unless it has moved since the last one.", "`\"main\"`"},
+	"onlyIfBranchHasChanged": {"not set", "cron only. A local branch; see When triggers fire.", "`\"main\"`"},
 }
 
 var settingsFieldHelp = map[string]fieldHelp{
@@ -197,10 +198,10 @@ func renderHelp(w io.Writer, name, text string, watch *cobra.Command, applicatio
 		"QuarantineReasons": strings.Join(daemon.QuarantineReasons(), ", "),
 		"RetentionDays":     daemon.DefaultRetentionDays,
 		"SettingsFields":    fieldTable(reflect.TypeFor[config.Settings](), settingsFieldHelp),
+		"StreamFile":        runner.StreamFile,
 		"TaskFields":        fieldTable(reflect.TypeFor[model.TaskDef](), taskFieldHelp),
 		"TextCommands":      commandsWithFlag(watch, "json"),
 		"TriggerFields":     fieldTable(reflect.TypeFor[model.TriggerDef](), triggerFieldHelp),
-		"WorktreeTTL":       fmt.Sprintf("%d hours", int(daemon.WorktreeTTL.Hours())),
 	})
 }
 

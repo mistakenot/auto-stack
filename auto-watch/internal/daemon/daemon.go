@@ -291,6 +291,8 @@ func (s *Service) Cancel(ctx context.Context, runID int64) (model.RunState, erro
 		// fail without kill
 	}
 
+	s.appendAnswer(ctx, &run)
+
 	now := s.Now()
 	msg := "cancelled via task.cancel"
 	updated, err := s.Store.MarkRunTerminal(ctx, run.ID, model.RunFailed, nil, now, msg)
@@ -571,6 +573,7 @@ func (s *Service) Reap(ctx context.Context) error {
 			if now.Sub(run.StartedAt) < lostGrace {
 				continue
 			}
+			s.appendAnswer(ctx, run)
 			if err := s.finishRun(ctx, run, now, terminalUpdate{
 				state:        model.RunFailed,
 				reason:       reasonSessionLost,
@@ -585,6 +588,7 @@ func (s *Service) Reap(ctx context.Context) error {
 			// Reap did after reading the exit-code file. Stopping an absent session
 			// is not an error.
 			_ = b.Stop(ctx, binding)
+			s.appendAnswer(ctx, run) // before exitedUpdate reads the log
 			if err := s.finishRun(ctx, run, now, exitedUpdate(run, st.ExitCode)); err != nil {
 				return err
 			}
@@ -857,6 +861,19 @@ func (s *Service) ReconcileOrphans(ctx context.Context) error {
 	return nil
 }
 
+// appendAnswer copies a claude run's final answer from its message stream to its
+// output log. Call it once the run's session has ended; calling it again changes
+// nothing. A failure is only warned about: the run's outcome does not depend on
+// it, and the answer is still in the stream file.
+func (s *Service) appendAnswer(ctx context.Context, run *model.RunRecord) {
+	if run.TaskType != "claude" || run.RuntimeDir == "" || run.OutputPath == "" {
+		return
+	}
+	if err := runner.AppendAnswer(run.RuntimeDir, run.OutputPath); err != nil {
+		_ = s.systemWarning(ctx, run, fmt.Sprintf("run %d: its final answer is missing from output.log; read it in %s", run.ID, filepath.Join(run.RuntimeDir, runner.StreamFile)), err)
+	}
+}
+
 // terminalUpdate carries everything finishRun needs to move a running run to a
 // terminal state: the target state, the (optional) exit code and failure reason,
 // the Event message and the stored error_message, plus any extra Event metadata.
@@ -988,6 +1005,7 @@ func (s *Service) reapPastDeadline(ctx context.Context, run *model.RunRecord, b 
 	stopErr := b.Stop(ctx, binding)
 	statusTerminal := statusErr == nil && (st.State == backend.StatusLost || st.State == backend.StatusExited)
 	if stopErr == nil || statusTerminal {
+		s.appendAnswer(ctx, run) // a run can give its answer and then hang
 		return s.finishRun(ctx, run, now, terminalUpdate{
 			state:        model.RunFailed,
 			reason:       reasonTimedOut,
@@ -1084,6 +1102,7 @@ func (s *Service) Clean(ctx context.Context, force bool) error {
 					continue
 				}
 			}
+			s.appendAnswer(ctx, run)
 			message := "killed by auto watch clean --force"
 			updated, err := s.Store.MarkRunFailedWithReason(ctx, run.ID, nil, now, message, reasonCancelled)
 			if err != nil {

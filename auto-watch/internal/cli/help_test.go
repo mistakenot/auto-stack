@@ -18,6 +18,7 @@ import (
 	"github.com/mistakenot/auto-watch/internal/config"
 	"github.com/mistakenot/auto-watch/internal/daemon"
 	"github.com/mistakenot/auto-watch/internal/model"
+	"github.com/mistakenot/auto-watch/internal/runner"
 	"github.com/mistakenot/auto-watch/internal/testutil"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -72,13 +73,13 @@ func TestEveryCommandAndFlagIsDescribed(t *testing.T) {
 	}
 }
 
-func docsOutput(t *testing.T, name string) string {
+func docsOutput(t *testing.T, args ...string) string {
 	t.Helper()
 	var out bytes.Buffer
 	root := cli.NewRootCmd(app.New(&out, io.Discard))
-	root.SetArgs([]string{name})
+	root.SetArgs(args)
 	if err := root.Execute(); err != nil {
-		t.Fatalf("auto watch %s: %v", name, err)
+		t.Fatalf("auto watch %s: %v", strings.Join(args, " "), err)
 	}
 	return out.String()
 }
@@ -386,5 +387,26 @@ func TestDocsFitInOneToolResult(t *testing.T) {
 	const limit = 30_000
 	if n := len(docsOutput(t, "docs")); n > limit {
 		t.Errorf("auto watch docs prints %d bytes, over %d: an agent cannot read it in one go", n, limit)
+	}
+}
+
+// Startup is what `run get` shows of a claude run's beginning: the docs and the
+// command's help name each part, and the file that follows the run live.
+func TestDocsCoverAClaudeRunsRecord(t *testing.T) {
+	texts := map[string]string{
+		"auto watch docs":           docsOutput(t, "docs"),
+		"auto watch run get --help": docsOutput(t, "run", "get", "--help"),
+	}
+	want := []string{"startup", runner.StreamFile}
+	for field := range reflect.TypeFor[runner.Startup]().Fields() {
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		want = append(want, name)
+	}
+	for source, text := range texts {
+		for _, name := range want {
+			if !strings.Contains(text, name) {
+				t.Errorf("%s does not mention %s", source, name)
+			}
+		}
 	}
 }

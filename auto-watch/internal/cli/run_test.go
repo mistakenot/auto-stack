@@ -289,7 +289,7 @@ func TestRunGetFullProjection(t *testing.T) {
 		"task_type", "resource_key", "branch", "state", "failure_reason", "exit_code",
 		"started_at", "completed_at", "deadline_at", "binding", "runtime_dir",
 		"output_path", "exit_path", "worktree_path", "error_message", "output_tail",
-		"agent_session_id", "readonly", "writable",
+		"agent_session_id", "readonly", "writable", "startup",
 	}
 	assertExactKeys(t, obj, wantKeys)
 	if got := string(obj["agent_session_id"]); got != `"`+seedAgentSessionID+`"` {
@@ -313,6 +313,9 @@ func TestRunGetFullProjection(t *testing.T) {
 	}
 	if string(obj["deadline_at"]) == "null" {
 		t.Fatal("deadline_at should be set for this run")
+	}
+	if string(obj["startup"]) != "null" {
+		t.Fatalf("startup of a run with no stream file should be null, got %s", obj["startup"])
 	}
 	if string(obj["worktree_path"]) == "null" {
 		t.Fatal("worktree_path should be set for this claude run")
