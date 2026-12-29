@@ -34,7 +34,7 @@ func TestE2EFolderLinkMigration(t *testing.T) {
 	}
 
 	out, _, _ := runCLI(t, ws, "fix")
-	if !strings.Contains(out, "FOLDER LINK: 2 files in pkg/cache/ link doc c0ffee00") {
+	if !strings.Contains(out, "FOLDER LINK (optional): pkg/cache/ (doc c0ffee00, 2 files)") {
 		t.Fatalf("expected folder link suggestion:\n%s", out)
 	}
 
@@ -69,7 +69,7 @@ func TestE2EFolderLinkMigration(t *testing.T) {
 	// A code edit anywhere in the subtree stales the single line.
 	write("pkg/cache/inner/shard.go", "package inner\n")
 	out, _, exit = runCLI(t, ws, "fix")
-	if exit == 0 || !strings.Contains(out, "location:  pkg/cache/.autodoc:1") {
+	if exit == 0 || !strings.Contains(out, "LINK STALE  pkg/cache/.autodoc:1  → review docs/cache.md, then run: auto doc fixed pkg/cache/.autodoc") {
 		t.Fatalf("expected stale folder link after edit: exit=%d\n%s", exit, out)
 	}
 	if _, stderr, exit := runCLI(t, ws, "fixed", "pkg/cache/.autodoc"); exit != 0 {

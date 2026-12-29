@@ -15,14 +15,23 @@ func WriteHooks(outputDir string, rows []model.HookEventRow) error {
 		return nil
 	}
 
+	// Read-merge-write is only safe under one writer at a time: two overlapping
+	// runs would each merge their rows into the same partition and the second
+	// rename would drop the first's. Hold the output lock for the whole write.
+	unlock, err := lockOutput(outputDir)
+	if err != nil {
+		return fmt.Errorf("lock output dir: %w", err)
+	}
+	defer unlock()
+
 	partitions := groupHooksByMonth(rows)
 	for key, hookRows := range partitions {
 		dir := filepath.Join(outputDir, "hooks", fmt.Sprintf("year=%d", key.Year), fmt.Sprintf("month=%02d", key.Month))
 		path := filepath.Join(dir, "hooks.parquet")
 
-		existing, err := readExistingParquet[model.HookEventRow](path)
+		existing, err := readPartitionForMerge[model.HookEventRow](path, "hooks")
 		if err != nil {
-			log.Printf("warning: could not read existing %s: %v (overwriting)", path, err)
+			return err
 		}
 
 		merged := mergeByID(existing, hookRows, func(r *model.HookEventRow) string { return r.ID })

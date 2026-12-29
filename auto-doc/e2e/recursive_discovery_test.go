@@ -43,7 +43,7 @@ func TestE2ERecursiveDiscoveryAcrossCommands(t *testing.T) {
 	if exit == 0 {
 		t.Fatalf("expected non-zero exit for doc issues, got exit=%d", exit)
 	}
-	for _, needle := range []string{"`docs/root.md`", "`auto-doc/docs/subdoc.md`", "`auto-etl-2/docs/etl2.md`"} {
+	for _, needle := range []string{"DOC STALE   docs/root.md  → ", "DOC STALE   auto-doc/docs/subdoc.md  → ", "DOC STALE   auto-etl-2/docs/etl2.md  → "} {
 		if !strings.Contains(fixOut, needle) {
 			t.Fatalf("fix output missing %s:\n%s", needle, fixOut)
 		}

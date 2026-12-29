@@ -170,7 +170,7 @@ After coding with Claude Code, Codex, or other agents, extract and normalize the
 auto etl run
 ```
 
-This reads raw session logs (default: `~/.claude/projects`), normalizes them into Parquet datasets, and writes incremental output to `~/.auto/etl/output/`:
+This reads raw session logs (Claude Code from `~/.claude/projects`, set with `--input`; Codex rollouts from `~/.codex/sessions` and its sibling `archived_sessions/`, set with `--codex-input`), normalizes them into Parquet datasets, and writes incremental output to `~/.auto/etl/output/`. Limit a run to some agents with `--agent claude` or `--agent codex` (repeatable). Codex rollouts are discovered but not parsed yet.
 
 ```
 ~/.auto/etl/output/

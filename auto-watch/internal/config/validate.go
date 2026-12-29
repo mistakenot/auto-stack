@@ -5,12 +5,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/mistakenot/auto-watch/internal/model"
 	"github.com/robfig/cron/v3"
 )
+
+// idRule says what idPattern accepts, for error messages.
+const idRule = "must be lowercase letters, digits and single hyphens, e.g. triage-prs (^[a-z0-9]+(?:-[a-z0-9]+)*$)"
 
 var (
 	idPattern  = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
@@ -20,14 +25,19 @@ var (
 // ValidateGlobalConfig validates the project registry. It lives in global.go,
 // delegating to the shared registry validator.
 
-func ValidateProjectConfig(cfg model.ProjectConfig) []model.ValidationError {
+// ValidateProjectConfig validates a project config. backends is the set of
+// registered Backend names (from the Backend registry), threaded through so a
+// TaskDef's backend can be checked against what is actually registered.
+// repoRoot is the Project's checkout, which a TaskDef's writable folders are
+// resolved against.
+func ValidateProjectConfig(repoRoot string, cfg model.ProjectConfig, backends []string) []model.ValidationError {
 	errs := []model.ValidationError{}
 	if !idPattern.MatchString(cfg.ID) {
 		errs = append(errs, model.ValidationError{
 			Code:    "invalid_project_id",
 			Path:    "$.id",
 			Field:   "id",
-			Message: "project id must match ^[a-z0-9]+(?:-[a-z0-9]+)*$",
+			Message: "project id " + idRule,
 			Value:   cfg.ID,
 		})
 	}
@@ -39,7 +49,7 @@ func ValidateProjectConfig(cfg model.ProjectConfig) []model.ValidationError {
 	sort.Strings(taskNames)
 	for _, id := range taskNames {
 		taskIDs[id] = struct{}{}
-		errs = append(errs, ValidateTaskEntry(id, cfg.Tasks[id])...)
+		errs = append(errs, ValidateTaskEntry(repoRoot, id, cfg.Tasks[id], backends)...)
 	}
 	triggerNames := make([]string, 0, len(cfg.Triggers))
 	for id := range cfg.Triggers {
@@ -53,7 +63,11 @@ func ValidateProjectConfig(cfg model.ProjectConfig) []model.ValidationError {
 	return errs
 }
 
-func ValidateTaskEntry(id string, def model.TaskDef) []model.ValidationError {
+// ValidateTaskEntry validates one TaskDef. backends is the set of registered
+// Backend names; a non-empty def.Backend not among them is an unknown_backend
+// error. An empty def.Backend is always valid (it means the default Backend).
+// repoRoot is the Project's checkout, which def.Writable is resolved against.
+func ValidateTaskEntry(repoRoot, id string, def model.TaskDef, backends []string) []model.ValidationError {
 	errs := []model.ValidationError{}
 	path := "$.tasks." + id
 	if !idPattern.MatchString(id) {
@@ -61,10 +75,36 @@ func ValidateTaskEntry(id string, def model.TaskDef) []model.ValidationError {
 			Code:    "invalid_task_id",
 			Path:    path,
 			Field:   "id",
-			Message: "task id must match ^[a-z0-9]+(?:-[a-z0-9]+)*$",
+			Message: "task id " + idRule,
 			Value:   id,
 		})
 	}
+	if backendName := strings.TrimSpace(def.Backend); backendName != "" {
+		if !slices.Contains(backends, backendName) {
+			registered := append([]string(nil), backends...)
+			sort.Strings(registered)
+			errs = append(errs, model.ValidationError{
+				Code:    "unknown_backend",
+				Path:    path + ".backend",
+				Field:   "backend",
+				Message: "unknown backend; registered backends: " + strings.Join(registered, ", "),
+				Value:   def.Backend,
+			})
+		}
+	}
+	if timeout := strings.TrimSpace(def.Timeout); timeout != "" {
+		d, err := time.ParseDuration(timeout)
+		if err != nil || d <= 0 {
+			errs = append(errs, model.ValidationError{
+				Code:    "invalid_timeout",
+				Path:    path + ".timeout",
+				Field:   "timeout",
+				Message: "timeout must be a positive Go duration (e.g. 30m, 2h)",
+				Value:   def.Timeout,
+			})
+		}
+	}
+	errs = append(errs, validateReadonly(repoRoot, path, &def)...)
 	switch def.Type {
 	case "bash":
 		if strings.TrimSpace(def.Command) == "" {
@@ -72,7 +112,7 @@ func ValidateTaskEntry(id string, def model.TaskDef) []model.ValidationError {
 				Code:    "missing_task_command",
 				Path:    path,
 				Field:   "command",
-				Message: "bash tasks require command",
+				Message: "bash tasks require command; set it to the shell command to run",
 			})
 		}
 		if strings.TrimSpace(def.Prompt) != "" {
@@ -80,7 +120,7 @@ func ValidateTaskEntry(id string, def model.TaskDef) []model.ValidationError {
 				Code:    "unexpected_task_prompt",
 				Path:    path,
 				Field:   "prompt",
-				Message: "bash tasks must not set prompt",
+				Message: "bash tasks must not set prompt; remove it, or set type to claude",
 				Value:   def.Prompt,
 			})
 		}
@@ -90,7 +130,7 @@ func ValidateTaskEntry(id string, def model.TaskDef) []model.ValidationError {
 				Code:    "missing_task_prompt",
 				Path:    path,
 				Field:   "prompt",
-				Message: "claude tasks require prompt",
+				Message: "claude tasks require prompt; set it to the text or skill to give Claude",
 			})
 		}
 		if strings.TrimSpace(def.Command) != "" {
@@ -98,7 +138,7 @@ func ValidateTaskEntry(id string, def model.TaskDef) []model.ValidationError {
 				Code:    "unexpected_task_command",
 				Path:    path,
 				Field:   "command",
-				Message: "claude tasks must not set command",
+				Message: "claude tasks must not set command; remove it, or set type to bash",
 				Value:   def.Command,
 			})
 		}
@@ -107,7 +147,7 @@ func ValidateTaskEntry(id string, def model.TaskDef) []model.ValidationError {
 			Code:    "invalid_task_type",
 			Path:    path,
 			Field:   "type",
-			Message: "task type must be bash or claude",
+			Message: "task type must be " + strings.Join(model.TaskTypes, " or "),
 			Value:   def.Type,
 		})
 	}
@@ -122,7 +162,7 @@ func ValidateTriggerEntry(id string, def *model.TriggerDef, tasks map[string]str
 			Code:    "invalid_trigger_id",
 			Path:    path,
 			Field:   "id",
-			Message: "trigger id must match ^[a-z0-9]+(?:-[a-z0-9]+)*$",
+			Message: "trigger id " + idRule,
 			Value:   id,
 		})
 	}
@@ -133,7 +173,7 @@ func ValidateTriggerEntry(id string, def *model.TriggerDef, tasks map[string]str
 				Code:    "invalid_cron",
 				Path:    path,
 				Field:   "when",
-				Message: "trigger cron must be a valid 5-field cron expression",
+				Message: fmt.Sprintf("cron triggers need when, a valid 5-field cron expression such as \"0 9 * * 1-5\" (%v)", err),
 				Value:   def.When,
 			})
 		}
@@ -143,14 +183,14 @@ func ValidateTriggerEntry(id string, def *model.TriggerDef, tasks map[string]str
 				Code:    "missing_trigger_glob",
 				Path:    path,
 				Field:   "glob",
-				Message: "file_created triggers require a glob pattern",
+				Message: "file_created triggers require glob, a path pattern from the repo root such as docs/**/*.md",
 			})
 		} else if _, err := filepath.Match(def.Glob, ""); err != nil {
 			errs = append(errs, model.ValidationError{
 				Code:    "invalid_trigger_glob",
 				Path:    path,
 				Field:   "glob",
-				Message: "glob pattern is invalid",
+				Message: fmt.Sprintf("glob is not a valid pattern (%v); use one such as docs/**/*.md", err),
 				Value:   def.Glob,
 			})
 		}
@@ -159,7 +199,7 @@ func ValidateTriggerEntry(id string, def *model.TriggerDef, tasks map[string]str
 			Code:    "invalid_trigger_type",
 			Path:    path,
 			Field:   "type",
-			Message: "trigger type must be cron or file_created",
+			Message: "trigger type must be " + strings.Join(model.TriggerTypes, " or "),
 			Value:   def.Type,
 		})
 	}
@@ -171,7 +211,7 @@ func ValidateTriggerEntry(id string, def *model.TriggerDef, tasks map[string]str
 				Code:    "unknown_task_reference",
 				Path:    taskPath,
 				Field:   "tasks",
-				Message: "trigger references an unknown task",
+				Message: fmt.Sprintf("trigger references an unknown task; define task %s, or remove it from this list", taskID),
 				Value:   taskID,
 			})
 		}
@@ -180,7 +220,7 @@ func ValidateTriggerEntry(id string, def *model.TriggerDef, tasks map[string]str
 				Code:    "duplicate_task_reference",
 				Path:    taskPath,
 				Field:   "tasks",
-				Message: "trigger contains duplicate task ids",
+				Message: "trigger lists this task more than once; remove the repeat",
 				Value:   taskID,
 			})
 		}
@@ -192,7 +232,7 @@ func ValidateTriggerEntry(id string, def *model.TriggerDef, tasks map[string]str
 				Code:    "invalid_branch_name",
 				Path:    path,
 				Field:   "onlyIfBranchHasChanged",
-				Message: "branch name is invalid",
+				Message: "branch name is invalid; use the name of a local branch, e.g. main",
 				Value:   branch,
 			})
 		}

@@ -79,11 +79,28 @@ func Write(outputDir string, rows *model.TransformedRows) error {
 // permanent loss of every row already in that partition, which is the failure
 // this whole change exists to remove.
 func mergePartition[T any](path string, incoming []T, id func(*T) string) ([]T, error) {
-	existing, err := readExistingParquet[T](path)
+	existing, err := readPartitionForMerge[T](path, "sessions")
 	if err != nil {
-		return nil, fmt.Errorf("read existing %s: %w (refusing to overwrite it)", path, err)
+		return nil, err
 	}
 	return mergeByID(existing, incoming, id), nil
+}
+
+// readPartitionForMerge reads the rows already stored at path so a writer can
+// merge into them. A missing file is an empty partition; any other read failure
+// is fatal, and the file is left exactly as it is.
+//
+// Every read-merge-write writer must go through here. Treating an unreadable
+// partition as empty and writing only the incoming rows over it destroys every
+// row it held — and for the git, GitHub and hooks sources, whose input cursors
+// advance after the write, those rows are never re-ingested. source names the
+// `auto etl run --only` source that owns the partition, for the remediation hint.
+func readPartitionForMerge[T any](path, source string) ([]T, error) {
+	existing, err := readExistingParquet[T](path)
+	if err != nil {
+		return nil, fmt.Errorf("read existing %s: %w (refusing to overwrite it; inspect the file or move it aside, then rebuild with 'auto etl run --full --only %s')", path, err, source)
+	}
+	return existing, nil
 }
 
 type partKey struct {

@@ -1,8 +1,12 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,17 +21,18 @@ import (
 	"github.com/mistakenot/auto-watch/internal/model"
 )
 
-func Run(ctx context.Context, cwd string) (string, []model.DoctorCheck) {
+func Run(ctx context.Context, cwd string, backends []string) (string, []model.DoctorCheck) {
 	checks := []model.DoctorCheck{
 		checkTmux(ctx),
 		checkClaude(),
 		checkGit(ctx),
 		checkSettings(),
+		checkWatchSettings(backends),
 		checkDaemonUnit(),
 		checkHostConfig(),
 	}
-	if repoRoot, err := gitx.FindRepoRoot(cwd); err == nil {
-		checks = append(checks, checkProjectConfig(repoRoot))
+	if repoRoot, err := gitx.FindRepoRoot(ctx, cwd); err == nil {
+		checks = append(checks, checkProjectConfig(repoRoot, backends))
 	}
 	status := "ok"
 	for _, check := range checks {
@@ -46,6 +51,32 @@ func HasFailures(checks []model.DoctorCheck) bool {
 		}
 	}
 	return false
+}
+
+// fatalCheckNames are the checks whose failure must stop `auto watch start`.
+// Everything else (tmux, claude, git, daemon_unit, project_config) is a
+// non-fatal warning: a bad project config only skips that Project (the tick
+// validates each TaskDef per entry), and tmux/claude only matter for the task
+// types that use them. The store open/migrate is the other fatal condition and
+// is checked separately by the caller (openStore), not here.
+var fatalCheckNames = map[string]bool{
+	"settings":    true,
+	"host_config": true,
+}
+
+// Preflight runs the daemon's startup checks and reports whether any FATAL check
+// failed (settings dir or host config). The caller prints every non-ok check as
+// a warning and exits only when fatalFailed is true, so a missing tmux/claude or
+// an invalid Project config no longer crash-loops the daemon. `auto watch
+// doctor` keeps its own all-checks exit semantics via Run/HasFailures.
+func Preflight(ctx context.Context, cwd string, backends []string) (checks []model.DoctorCheck, fatalFailed bool) {
+	_, checks = Run(ctx, cwd, backends)
+	for _, check := range checks {
+		if check.Status == "fail" && fatalCheckNames[check.Name] {
+			fatalFailed = true
+		}
+	}
+	return checks, fatalFailed
 }
 
 func checkTmux(ctx context.Context) model.DoctorCheck {
@@ -277,7 +308,7 @@ func checkHostConfig() model.DoctorCheck {
 	return model.DoctorCheck{Name: name, Status: "ok", Message: path}
 }
 
-func checkProjectConfig(repoRoot string) model.DoctorCheck {
+func checkProjectConfig(repoRoot string, backends []string) model.DoctorCheck {
 	path := config.ProjectConfigPath(repoRoot)
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return model.DoctorCheck{Name: "project_config", Status: "ok", Message: "project config not present in current repo"}
@@ -289,19 +320,54 @@ func checkProjectConfig(repoRoot string) model.DoctorCheck {
 			Status:      "fail",
 			Message:     "failed to load project config",
 			Remediation: "fix .auto/watch/project.json or rerun auto watch init",
-			Details:     err.Error(),
+			Details:     err.Error() + decodeErrorLine(path, err),
 		}
 	}
-	if errs := config.ValidateProjectConfig(cfg); len(errs) > 0 {
+	if errs := config.ValidateProjectConfig(repoRoot, cfg, backends); len(errs) > 0 {
 		return model.DoctorCheck{
 			Name:        "project_config",
 			Status:      "fail",
 			Message:     "project config failed validation",
 			Remediation: "fix .auto/watch/project.json",
-			Details:     errs[0].Message,
+			Errors:      errs,
+		}
+	}
+	if empty := config.TriggersWithoutTasks(cfg); len(empty) > 0 {
+		return model.DoctorCheck{
+			Name:        "project_config",
+			Status:      "warn",
+			Message:     "triggers with no tasks do nothing: " + strings.Join(empty, ", "),
+			Remediation: "link a task with auto watch trigger add-task --trigger <trigger-id> --task <task-id>, or remove the trigger with auto watch trigger remove --id <trigger-id>",
 		}
 	}
 	return model.DoctorCheck{Name: "project_config", Status: "ok", Message: path}
+}
+
+// decodeErrorLine returns " (line N)" for the place in the JSON file at path
+// that err, a decode error, points to. It is empty when err carries no
+// position: an unknown field, which its message names, or a read error.
+func decodeErrorLine(path string, err error) string {
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		return ""
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	var offset int64
+	switch {
+	case errors.As(err, &syntaxErr):
+		offset = syntaxErr.Offset
+	case errors.As(err, &typeErr):
+		offset = typeErr.Offset
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		data = bytes.TrimRight(data, " \t\r\n")
+		offset = int64(len(data))
+	default:
+		return ""
+	}
+	// The offset counts the bytes read, so the last of them is the bad one.
+	before := data[:max(0, min(offset-1, int64(len(data))))]
+	return fmt.Sprintf(" (line %d)", bytes.Count(before, []byte("\n"))+1)
 }
 
 func versionAtLeast(version string, wantMajor, wantMinor int) bool {

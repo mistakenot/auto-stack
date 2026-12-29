@@ -91,7 +91,7 @@ func read() {
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "LINK STALE: source changed, doc may need updating") {
+	if !strings.Contains(out, "LINK STALE  pkg/cache/lru.go:") {
 		t.Fatalf("missing scope mismatch block:\n%s", out)
 	}
 }
@@ -124,7 +124,7 @@ func read() {
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "LINK STALE: doc updated, source tag needs refresh") {
+	if !strings.Contains(out, "why: doc changed since the tag was written") {
 		t.Fatalf("missing doc mismatch block:\n%s", out)
 	}
 }
@@ -152,7 +152,7 @@ func read() {
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "LINK STALE: both source and doc changed since last sync") {
+	if !strings.Contains(out, "why: doc and code changed since the tag was written") {
 		t.Fatalf("missing both-mismatch block:\n%s", out)
 	}
 }
@@ -179,7 +179,7 @@ func read() {
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "LINK ORPHANED: doc not found for id cafecafe") {
+	if !strings.Contains(out, "doc id cafecafe not found") {
 		t.Fatalf("missing orphaned-tag block:\n%s", out)
 	}
 }
@@ -206,16 +206,16 @@ func read() {
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "LINK ERROR: malformed autodoc tag") {
+	if !strings.Contains(out, "malformed tag; rewrite it as") {
 		t.Fatalf("missing malformed block:\n%s", out)
 	}
 }
 
 func TestFixGroupsDocIssues(t *testing.T) {
 	ws := testutil.NewWorkspace(t)
-	ws.WriteDoc("a.md", "a", "Summary A", "# A")
-	ws.WriteDoc("b.md", "b", "Summary B", "# B")
-	ws.WriteDoc("c.md", "c", "Summary C", "# C")
+	for _, n := range []string{"a", "b", "c", "d", "e", "f"} {
+		ws.WriteDoc(n+".md", n, "Summary "+n, "# "+n)
+	}
 	ws.InitGitRepo()
 
 	var buf bytes.Buffer
@@ -225,8 +225,22 @@ func TestFixGroupsDocIssues(t *testing.T) {
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "Group 1 of 2") || !strings.Contains(out, "Group 2 of 2") {
+	if !strings.Contains(out, "group 1 of 2: docs/a.md docs/c.md docs/e.md") || !strings.Contains(out, "group 2 of 2:") {
 		t.Fatalf("missing grouping output:\n%s", out)
+	}
+}
+
+// TestFixSkipsSubAgentGroupsForFewDocs checks the sub-agent preamble only
+// appears above the threshold.
+func TestFixSkipsSubAgentGroupsForFewDocs(t *testing.T) {
+	ws := testutil.NewWorkspace(t)
+	ws.WriteDoc("a.md", "a", "Summary A", "# A")
+	ws.InitGitRepo()
+
+	var buf bytes.Buffer
+	_ = Fix(&buf, ws.Dir, "docs", 4, nil, nil)
+	if out := buf.String(); strings.Contains(out, "sub-agent") || strings.Contains(out, "group 1") {
+		t.Fatalf("unexpected sub-agent preamble for one doc:\n%s", out)
 	}
 }
 
@@ -258,7 +272,7 @@ func read() {
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "doc:       auto-etl/docs/cache.md (id: deadbeef)") {
+	if !strings.Contains(out, "review auto-etl/docs/cache.md, then hand-edit tag to") {
 		t.Fatalf("expected repo-relative doc path in output:\n%s", out)
 	}
 }
@@ -285,7 +299,7 @@ hash: "00000000"
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "LINK ERROR: self-referencing autodoc tag") {
+	if !strings.Contains(out, "tag points at the doc it sits in") {
 		t.Fatalf("missing self-reference block:\n%s", out)
 	}
 }
@@ -365,5 +379,26 @@ func rewriteFile(t *testing.T, path, old, new string) {
 	updated := strings.Replace(string(data), old, new, 1)
 	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestFixLinkToStaleDocSaysFixDocFirst checks a link whose doc is itself
+// stale does not print a new tag (its doc hash is about to change) but says
+// to fix the doc first and rerun fix.
+func TestFixLinkToStaleDocSaysFixDocFirst(t *testing.T) {
+	ws := testutil.NewWorkspace(t)
+	ws.InitGitRepo()
+	ws.WriteDocWithId("cache.md", "deadbeef", "Cache", "Cache docs", "00000000", "# Cache")
+	ws.WriteSourceFile("pkg/cache/lru.go", "// [autodoc(deadbeef@00000000, 00000000)]\npackage cache\n")
+	ws.GitAddAll()
+
+	var buf bytes.Buffer
+	if err := Fix(&buf, ws.Dir, "docs", 2, nil, nil); err == nil {
+		t.Fatal("expected issues")
+	}
+	out := buf.String()
+	want := "LINK STALE  pkg/cache/lru.go:1  → review docs/cache.md, run: auto doc fixed docs/cache.md, then rerun auto doc fix for this tag's new hashes"
+	if !strings.Contains(out, want) || strings.Contains(out, "hand-edit tag to") {
+		t.Fatalf("want %q and no new tag:\n%s", want, out)
 	}
 }

@@ -1,7 +1,7 @@
-.PHONY: build clean test test-race vet fmt lint dist vulncheck install alloy alloy-models \
+.PHONY: build clean test test-race test-readonly-e2e test-readonly-watch-e2e test-readonly-systemd vet fmt lint dist vulncheck install alloy alloy-models \
        install-hooks install-tools gen-stats check fmt-check stale-refs test-install test-curl-install \
        fixtures verify-fixtures ui-serve \
-       fmt-staged lint-staged vulncheck-if-deps-changed autodoc-fix skills-check turtle-check beads-sync pre-commit \
+       fmt-staged lint-staged vulncheck-if-deps-changed secret-scan autodoc-fix skills-check turtle-check beads-sync pre-commit \
        skills-sync-locked skills-update-check post-merge post-checkout pre-push
 
 BUILD_DIR := bin
@@ -176,6 +176,21 @@ test-race:
 	done
 	@echo "All race-projects passed -race"
 
+# Read-only launcher against the real kernel and tmux, then against a real
+# `systemctl --user`. No Claude. With AUTOWATCH_E2E=1 a missing prerequisite
+# fails; the -list check fails if the pattern stops matching any test.
+test-readonly-e2e: READONLY_TESTS := ^TestReadOnlyE2E
+test-readonly-systemd: READONLY_TESTS := ^TestReadOnlySystemd
+test-readonly-e2e test-readonly-systemd:
+	cd auto-shared && go test -list '$(READONLY_TESTS)' ./backend/ | grep -q '^Test'
+	cd auto-shared && AUTOWATCH_E2E=1 go test -count=1 -v -run '$(READONLY_TESTS)' ./backend/
+
+# The same launcher as `auto watch` uses it: real tmux and kernel, stub claude.
+test-readonly-e2e: test-readonly-watch-e2e
+test-readonly-watch-e2e:
+	cd auto-watch && go test -list '^TestReadOnlyE2E' ./e2e/ | grep -q '^Test'
+	cd auto-watch && AUTOWATCH_E2E=1 go test -count=1 -v -run '^TestReadOnlyE2E' ./e2e/
+
 # --- Co-change snapshot fixtures ---
 
 # Regenerate the checked-in co-change snapshot fixture from this repo's own git
@@ -267,7 +282,8 @@ gen-stats:
 # Single entry point for the git pre-commit hook. Each sub-target is also
 # runnable standalone for debugging. Build + test are intentionally excluded
 # (CI runs those); pre-commit covers formatting, lint, vet, vulncheck (gated on
-# go.sum changes), fixture privacy guard, and repo housekeeping.
+# go.sum changes), fixture privacy guard, the staged secret scan, and repo
+# housekeeping.
 
 # Auto-format staged .go files in place and re-stage them: goimports (if installed)
 # fixes imports, then the pinned $(GOFMT) has the final say on layout.
@@ -299,6 +315,17 @@ vulncheck-if-deps-changed:
 	else \
 		echo "pre-commit: vulncheck skipped (no go.sum/go.mod changes)"; \
 	fi
+
+# Secret scan of the staged diff (auto-shared/secretscan): refuses the commit
+# with file, line, rule and remediation for GitHub tokens, credential-bearing
+# URLs, cloud keys, private key blocks, bearer tokens and high-entropy secret
+# assignments. Reviewed exceptions live in .auto/secretscan/allowlist.json.
+# Fails closed: a missing Go toolchain or a build error is an error, not a
+# skip. GIT_DIR/GIT_INDEX_FILE are deliberately NOT stripped for the scan
+# (unlike SKILL_GIT_ENV): `git commit -a` stages into a temporary index that
+# only GIT_INDEX_FILE names. The script strips them for the Go build only.
+secret-scan:
+	@"$(CURDIR)/scripts/secret-scan.sh" staged
 
 # autodoc fix reports doc-code drift; a non-zero exit means it found issues that
 # need attention. This is a blocking check: fix the reported docs (and run
@@ -378,5 +405,5 @@ turtle-check:
 		echo "pre-commit: turtle parse + lint passed"; \
 	fi
 
-pre-commit: fmt-staged fmt-check vet lint-staged stale-refs verify-fixtures vulncheck-if-deps-changed autodoc-fix skills-check turtle-check beads-sync
+pre-commit: fmt-staged fmt-check vet lint-staged stale-refs verify-fixtures vulncheck-if-deps-changed secret-scan autodoc-fix skills-check turtle-check beads-sync
 	@echo "pre-commit: all checks passed"

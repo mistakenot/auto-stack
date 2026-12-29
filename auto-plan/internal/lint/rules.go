@@ -674,8 +674,8 @@ func annexHash(c *Context) []Issue {
 		out = append(out, Issue{
 			Path: graph.NodePath(n.ID) + ".fields.hash", Field: "hash",
 			Message: msg,
-			Hint: "re-freeze the plan to record the hash (auto plan update " + c.Plan + " --lifecycle done), " +
-				"or restore the hash from history",
+			Hint: "a done plan refuses writes, so its hash cannot be recorded again; " +
+				"restore this plan's graph.json from git history",
 		})
 	}
 	return out

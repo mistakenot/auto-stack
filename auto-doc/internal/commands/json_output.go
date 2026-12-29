@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strings"
+	"path/filepath"
 
 	"github.com/datadyne-io/autodoc/internal/doctree"
 	"github.com/datadyne-io/autodoc/internal/frontmatter"
@@ -51,11 +51,22 @@ type StaleDocJSON struct {
 	Issues   []string `json:"issues"`
 }
 
-// FixIssueJSON is the JSON representation of a fix issue.
+// FixIssueJSON is the JSON representation of a fix issue. Paths are
+// repo-relative. Action is the same text the text mode prints after the
+// arrow; Command is set where one command resolves the entry (docs and
+// .autodoc files); NewTag is set for inline tags, which are edited by hand.
 type FixIssueJSON struct {
-	Type    string `json:"type"`
-	Path    string `json:"path"`
-	Details string `json:"details"`
+	Type             string   `json:"type"`
+	Path             string   `json:"path"`
+	Line             int      `json:"line,omitempty"`
+	Details          string   `json:"details"`
+	Action           string   `json:"action,omitempty"`
+	Command          string   `json:"command,omitempty"`
+	DocPath          string   `json:"doc_path,omitempty"`
+	CurrentDocHash   string   `json:"current_doc_hash,omitempty"`
+	CurrentScopeHash string   `json:"current_scope_hash,omitempty"`
+	NewTag           string   `json:"new_tag,omitempty"`
+	Files            []string `json:"files,omitempty"`
 }
 
 // FixedResultJSON is the JSON representation of a fixed result.
@@ -128,52 +139,71 @@ func StaleOutputJSON(w io.Writer, staleFiles []doctree.Entry) error {
 	return WriteJSON(w, docs)
 }
 
-// FixOutputJSON writes all fix issues as a JSON array to w.
-func FixOutputJSON(w io.Writer, docIssues []docIssue, linkIssues []linkcheck.LinkIssue, suggestions []FolderLinkSuggestion) error {
-	issues := make([]FixIssueJSON, 0, len(docIssues)+len(linkIssues))
-	for _, d := range docIssues {
-		if d.MissingFM {
-			issues = append(issues, FixIssueJSON{
-				Type:    "missing_frontmatter",
-				Path:    d.RepoRelPath,
-				Details: "File has no frontmatter with title, summary, and hash fields",
-			})
-		}
-		if d.StaleHash {
-			issues = append(issues, FixIssueJSON{
-				Type:    "stale_hash",
-				Path:    d.RepoRelPath,
-				Details: "Hash does not match content",
-			})
-		}
-		if d.DefaultTitle {
-			issues = append(issues, FixIssueJSON{
-				Type:    "default_title",
-				Path:    d.RepoRelPath,
-				Details: "Title is empty or matches filename",
-			})
-		}
-		if d.EmptyReadWhen {
-			issues = append(issues, FixIssueJSON{
-				Type:    "empty_read_when",
-				Path:    d.RepoRelPath,
-				Details: "read_when is empty",
-			})
-		}
-	}
-	for i := range linkIssues {
-		l := &linkIssues[i]
+// FixOutputJSON writes all fix issues as a JSON array to w. Advisory folder
+// link suggestions are included (type folder_link_suggestion) with their full
+// file lists.
+func FixOutputJSON(w io.Writer, r *FixResult) error {
+	issues := make([]FixIssueJSON, 0, len(r.Damaged)+len(r.DocIssues)+len(r.LinkIssues)+len(r.FolderSuggestions))
+	for _, d := range r.Damaged {
+		e := damagedEntry(d)
 		issues = append(issues, FixIssueJSON{
-			Type:    linkStatusString(l.Status),
-			Path:    l.Tag.FilePath,
-			Details: fmt.Sprintf("Tag at line %d: doc=%s@%s scope=%s", l.Tag.Line, l.Tag.DocId, l.Tag.DocHash, l.Tag.ScopeHash),
+			Type:    e.JSONType,
+			Path:    e.Path,
+			Line:    e.Line,
+			Details: "Non-Markdown file starts with an autodoc front matter block written by an older auto doc fixed",
+			Action:  e.Action,
 		})
 	}
-	for _, s := range suggestions {
+	for i := range r.DocIssues {
+		d := &r.DocIssues[i]
+		p := filepath.ToSlash(d.RepoRelPath)
+		add := func(typ, details string) {
+			issues = append(issues, FixIssueJSON{Type: typ, Path: p, Details: details, Action: docAction(d), Command: "auto doc fixed " + p})
+		}
+		if d.MissingFM {
+			add("missing_frontmatter", "File has no frontmatter with title, summary, and hash fields")
+		}
+		if d.StaleHash {
+			add("stale_hash", "Hash does not match content")
+		}
+		if d.DefaultTitle {
+			add("default_title", "Title is empty or matches filename")
+		}
+		if d.EmptySummary {
+			add("empty_summary", "summary is empty")
+		}
+		if d.EmptyReadWhen {
+			add("empty_read_when", "read_when is empty")
+		}
+	}
+	pending := pendingDocSet(r.DocIssues)
+	for i := range r.LinkIssues {
+		l := &r.LinkIssues[i]
+		e := linkEntry(r.RootDir, l, pending)
+		issues = append(issues, FixIssueJSON{
+			Type:             e.JSONType,
+			Path:             e.Path,
+			Line:             e.Line,
+			Details:          fmt.Sprintf("Tag at line %d: doc=%s@%s scope=%s", l.Tag.Line, l.Tag.DocId, l.Tag.DocHash, l.Tag.ScopeHash),
+			Action:           e.Action,
+			Command:          e.Command,
+			DocPath:          e.DocPath,
+			CurrentDocHash:   e.CurrentDocHash,
+			CurrentScopeHash: e.CurrentScopeHash,
+			NewTag:           e.NewTag,
+		})
+	}
+	for _, s := range r.FolderSuggestions {
+		details := fmt.Sprintf("%d files in %d folder(s) link doc %s inline; advisory: replace with one %s/.autodoc", len(s.Files), len(s.Folders), s.DocID, s.Dir)
+		if len(s.Folders) > 1 {
+			details += fmt.Sprintf("; note: %s/.autodoc would also cover untagged files and folders under %s/", s.Dir, s.Dir)
+		}
 		issues = append(issues, FixIssueJSON{
 			Type:    "folder_link_suggestion",
 			Path:    s.Dir,
-			Details: fmt.Sprintf("%d files in %d folder(s) link doc %s inline (%s); advisory: replace with one %s/.autodoc", len(s.Files), len(s.Folders), s.DocID, strings.Join(s.Files, ", "), s.Dir),
+			Details: details,
+			Action:  fmt.Sprintf("optional: create %s/.autodoc with [autodoc"+"(%s@00000000, 00000000)], remove the inline tags from the listed files, then run: auto doc fixed %s/.autodoc", s.Dir, s.DocID, s.Dir),
+			Files:   s.Files,
 		})
 	}
 	return WriteJSON(w, issues)

@@ -1,5 +1,5 @@
 ---
-hash: "74375278"
+hash: "4119c70d"
 id: "e277113a"
 read_when: "adding Codex session ingestion to auto-etl or mapping Codex fields to normalized schema"
 summary: "Requirements for ingesting OpenAI Codex session history into auto-etl normalized parquet datasets, covering file discovery, schema mapping, and Codex-specific idiosyncrasies."
@@ -9,6 +9,48 @@ title: "Codex Integration Requirements"
 # Codex Integration Requirements
 
 Add Codex CLI session history as a second ingestion source for auto-etl, producing the same normalized `messages` and `sessions` parquet datasets that the Claude parser already produces.
+
+> **Superseded in part (2026-12-21).** The on-disk format is now documented in
+> [docs/reference/codex-home-reference.md](../../docs/reference/codex-home-reference.md), captured
+> against `codex-cli 0.164.0` and the Codex source. Where the two disagree, the reference is right.
+> Known errors in the sections below, which were written against an older, smaller corpus:
+>
+> - Token counts **do** exist: `token_count.info.total_token_usage` (cumulative) and, from CLI 0.153,
+>   `token_usage_record` lines.
+> - Subagents **do** exist: `spawn_agent` / `wait_agent` / `close_agent` calls, and a child rollout
+>   links to its parent through `session_meta.source.subagent.thread_spawn.parent_thread_id`.
+> - File edits are `apply_patch` custom tool calls, not shell commands.
+> - Missing here: the code-mode `exec` tool, `write_stdin`, `update_plan`, `web_search_call`, the
+>   `world_state`, `compacted` and `token_usage_record` line types, the `ordinal` and `metadata`
+>   line keys, and the paginated history generation that starts at CLI 0.151.
+> - The corpus profile below is out of date.
+> - The CLI and file plan below is superseded by what auto-cb5.2 built: Codex is **not** an
+>   `--only` value; the sessions source covers every agent and `--agent claude|codex` limits it.
+>   There is no `ScanAndParseCodex`; each agent is a `parser.Source` (discover + parse) in
+>   `internal/parser/source.go`. `IsSubagent` is not always false (see Subagents above). See
+>   [Files Needed](#files-needed) and [CLI surface](#cli-surface).
+
+## Compatibility requirement
+
+Added 2026-12-21. Codex support must keep working across a Codex upgrade: Sessions written by older CLI versions stay readable, and the tooling works with both the older and the newer CLI. Details of each format generation and of the 0.164.0 to 0.179.0 changes are in the reference.
+
+Sessions on disk:
+
+- The parser reads every rollout generation in one pass: legacy (CLI 0.115 to 0.150) and paginated (0.151 onward). The generation is detected per file from `session_meta.history_mode` and the line types present, never from the installed CLI version.
+- Fixtures include at least one real-shaped file from each generation, and a new generation adds a fixture rather than replacing one.
+- Unknown line types, payload types and fields are skipped without failing the file.
+- Ingest never depends on Codex rewriting or migrating old rollouts, and never modifies a rollout.
+- A Session keeps its identity (the thread id) if Codex later rewrites, compresses (`.jsonl.zst`) or archives its file, so re-ingesting it replaces the earlier rows instead of duplicating them.
+- `state_5.sqlite` and the other stores are optional enrichment. A missing, renamed or newer-schema file degrades to rollout-only output, not an error.
+
+Hooks and launching (for the tools that integrate with a running Codex):
+
+- Hook payload handling accepts both the older and the newer shapes and ignores fields it does not know.
+- A launch uses only flags that exist on both sides of the upgrade: a positional prompt, stdin redirected from `/dev/null`, `--json`, and no `-c` overrides.
+- A consumer of `codex exec --json` tolerates event and item types it does not know.
+- Where behaviour must differ by version, branch on `codex --version`, and say so in `doctor`.
+
+Not yet verified: whether an older CLI rejects a `hooks.json` that names an event it does not know (for example `SessionEnd`).
 
 ## Source Data
 
@@ -177,22 +219,17 @@ The `payload.type` field determines the sub-structure:
 
 ## Files Needed
 
-### New files
+Updated 2026-12-21 for auto-cb5.2. Built so far:
 
-| File | Purpose |
+| File | What it holds |
 |------|---------|
-| `internal/parser/codex.go` | Codex JSONL parser -- `ScanAndParseCodex()` returning `[]ParsedSession` |
-| `internal/parser/codex_test.go` | Unit tests with fixture data |
-| `internal/parser/testdata/codex/` | Codex session fixture files |
+| `internal/parser/source.go` | The source seam. `parser.Source{Agent, Root, Discover, Parse}`; `ClaudeSource` and `CodexSource`; `Discover` (root -> `[]SourceFile{Agent, Path}`), `ParseFiles` (files -> `[]ParsedSession` + per-agent `ScanStats`) and `ScanSources` (both). Codex discovery: `{root}/{yyyy}/{mm}/{dd}/rollout-*.jsonl` and `.jsonl.zst`, plus `{root}/../archived_sessions/`; one file per thread (live before archived, `.jsonl` before `.zst`). Claude discovery skips `rollout-*` files. |
+| `internal/parser/parser.go` | `ParsedSession.Agent`; `ParseSession` (Claude) sets it; `ScanAndParse` is the Claude-only form of `ScanSources`. |
+| `internal/transform/transform.go` | Writes `raw.Agent` to `sessions.agent` instead of the literal `"claude"`. |
+| `internal/writer/drop.go` | `DropAgents`: removes one agent's Session rows and, by `session_id`, their Messages, for a scoped `--full`. |
+| `cmd/run.go` | `--codex-input` (default `$CODEX_HOME/sessions`, else `~/.codex/sessions`) and `--agent` (repeatable: `claude`, `codex`; default all). |
 
-### Modified files
-
-| File | Change |
-|------|--------|
-| `internal/parser/parser.go` | Extract shared types (`ParsedSession`, `ParsedLine`, `ParsedMessage`, `ParsedUsage`) if not already generic enough. No Claude-specific changes. |
-| `internal/transform/transform.go` | Should work unchanged -- it consumes `[]ParsedSession` regardless of source. May need minor adjustments if Codex `ParsedLine` populates fields differently. |
-| `cmd/run.go` | Add `--codex-input` flag (default `~/.codex/sessions`). Wire Codex scan into the pipeline. Add `"codex"` to the `--only` source filter. |
-| `internal/model/model.go` | No schema changes expected -- existing fields cover Codex data. |
+Still to build: `internal/parser/codex.go` with the Codex parse step (auto-cb5.11 reader, auto-cb5.3 mapping), set as `CodexSource`'s `Parse`. Until then Codex files are found, counted and skipped; `--debug` reports `N skipped: no codex parser yet`. `internal/model/model.go` needs no schema change: the agent is on Sessions only, and Messages reach it by join.
 
 ## Schema Mapping
 
@@ -472,16 +509,12 @@ This is intentional: downstream tools (autosearch, autoreflect) query a single u
 
 ### CLI surface
 
-Follow the `--only` flag pattern established in `cmd/run.go`:
+As built (auto-cb5.2):
 
-1. Add `"codex"` to `validOnlyValues`.
-2. Add a `--codex-input` flag (default `~/.codex/sessions`).
-3. When `sources["codex"]` is true (or when running all sources by default), call `ScanAndParseCodex(codexInputDir, ...)`.
-4. Merge the returned `[]ParsedSession` with the Claude sessions before passing to `transform.Transform()`.
-
-The `--only sessions` value should continue to mean Claude sessions. Codex is a new value: `--only codex`. Running without `--only` runs all sources.
-
-Alternatively, rename `"sessions"` to `"claude"` for clarity, but that's a breaking change. Prefer adding `"codex"` alongside `"sessions"` for now.
+- `--input` stays the Claude root. `--codex-input` is the Codex sessions root (default `$CODEX_HOME/sessions`, else `~/.codex/sessions`); its sibling `archived_sessions/` is read too. A missing directory is not an error.
+- The `sessions` value of `--only` covers every agent. `--only` does not take agent names.
+- `--agent` (repeatable or comma-separated; trimmed, lowercased, deduplicated) limits the sessions source to `claude` and/or `codex`; the default is every agent. An unknown value fails fast and lists the valid ones. `--agent` with an `--only` that leaves out `sessions` is a usage error.
+- `--full` for the sessions source: with every agent selected it removes the `messages` and `sessions` datasets, as before. With `--agent` narrowing the run it drops only the selected agents' rows (`writer.DropAgents`), because the run that follows rebuilds only those agents. When the per-file input cursor (auto-6t1.2) lands, its entries are keyed by (agent, path) and `resetSessions` in `cmd/run.go` resets only the selected agents' entries.
 
 ### Progress reporting
 
@@ -680,7 +713,7 @@ Watch for:
 
 The writer's incrementality logic (skip past partitions, regenerate current period) works identically for mixed Claude+Codex data. Since both sources produce the same `model.AgentMessage` / `model.AgentSession` types, a partition may contain rows from both agents. This is correct -- the partition is time-based, not agent-based.
 
-A `--full` rebuild will regenerate all partitions including Codex data.
+A `--full` rebuild regenerates the selected agents' rows: every agent's by default, only Codex's with `--agent codex`.
 
 ## Rollout and Data Safety
 

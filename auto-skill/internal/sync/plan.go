@@ -156,6 +156,12 @@ func planRepoGroup(c *cache.Cache, gate *trust.Gate, gio trust.GateIO, syaml *sk
 	resolved := map[string]resolveOutcome{}
 	for i := range g.skills {
 		sp := planOnlineSkill(repo, syaml, mode, g, g.skills[i], resolved)
+		// An explicit update also repairs a lock entry whose ref/state lag its
+		// commit (written by an older binary), even when upstream has not moved,
+		// so doctor's lock_identity_stale remediation actually clears it.
+		if mode.rewrite && sp.Err == nil && sp.TargetCommit != "" && g.skills[i].entry.IdentityStale() {
+			sp.LockRewrite = true
+		}
 		if sp.Err != nil {
 			plan.Errors = append(plan.Errors, sp.Err)
 		}

@@ -26,15 +26,24 @@ func WriteGitHub(outputDir string, result *model.GitHubSyncResult) error {
 		return nil
 	}
 
+	// Read-merge-write is only safe under one writer at a time: two overlapping
+	// runs would each merge their rows into the same partition and the second
+	// rename would drop the first's. Hold the output lock for the whole write.
+	unlock, err := lockOutput(outputDir)
+	if err != nil {
+		return fmt.Errorf("lock output dir: %w", err)
+	}
+	defer unlock()
+
 	// Write pull_requests (monthly partitions, read-merge-write)
 	prPartitions := groupPRsByMonth(result.PullRequests)
 	for key, prs := range prPartitions {
 		dir := filepath.Join(outputDir, "pull_requests", fmt.Sprintf("year=%d", key.Year), fmt.Sprintf("month=%02d", key.Month))
 		path := filepath.Join(dir, "pull_requests.parquet")
 
-		existing, err := readExistingParquet[model.PullRequest](path)
+		existing, err := readPartitionForMerge[model.PullRequest](path, "github")
 		if err != nil {
-			log.Printf("warning: could not read existing %s: %v (overwriting)", path, err)
+			return err
 		}
 
 		merged := mergePRs(existing, prs)
@@ -50,9 +59,9 @@ func WriteGitHub(outputDir string, result *model.GitHubSyncResult) error {
 		dir := filepath.Join(outputDir, "pull_request_comments", fmt.Sprintf("year=%d", key.Year), fmt.Sprintf("month=%02d", key.Month))
 		path := filepath.Join(dir, "pull_request_comments.parquet")
 
-		existing, err := readExistingParquet[model.PRComment](path)
+		existing, err := readPartitionForMerge[model.PRComment](path, "github")
 		if err != nil {
-			log.Printf("warning: could not read existing %s: %v (overwriting)", path, err)
+			return err
 		}
 
 		// For retried PRs, delete all old comments for that PR then insert new ones

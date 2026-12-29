@@ -30,16 +30,28 @@ type LockEntry struct {
 	Source      string `json:"source"`
 	URL         string `json:"url"`
 	VersionSpec string `json:"version_spec"`
-	Ref         string `json:"ref"`
-	Commit      string `json:"commit"`
-	Subpath     string `json:"subpath"`
-	Private     bool   `json:"private"`
-	Local       bool   `json:"local"`
-	State       string `json:"state"`
+	// Ref is the commit the entry was last resolved to: every writer sets it to
+	// Commit (see IdentityStale). Display-only provenance — resolution reads
+	// VersionSpec and materialization reads Commit, never Ref.
+	Ref     string `json:"ref"`
+	Commit  string `json:"commit"`
+	Subpath string `json:"subpath"`
+	Private bool   `json:"private"`
+	Local   bool   `json:"local"`
+	State   string `json:"state"`
 	// Plugin names the lock.Plugins key that owns this skill entry (empty for a
 	// standalone skill). A member's version intent and commit come from the
 	// plugin; it cannot be updated or removed on its own.
 	Plugin string `json:"plugin,omitempty"`
+}
+
+// IdentityStale reports whether a lock entry that already carries a resolved
+// commit has fallen out of step with it: Ref must equal Commit (Ref records the
+// commit the entry was last resolved to, as every writer sets it) and State must
+// be "resolved". An entry with no commit (a fresh migrate, awaiting its first
+// resolve) is not stale. Only `auto skill update` repairs it; doctor reports it.
+func (e LockEntry) IdentityStale() bool {
+	return e.Commit != "" && (e.Ref != e.Commit || e.State != "resolved")
 }
 
 // ParseLock strictly decodes lock.json, rejecting unknown keys (including any

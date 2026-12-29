@@ -653,6 +653,25 @@ func doctorReport(env skill.Env) (map[string]any, error) {
 		}
 	}
 
+	// ── lock identity (OFFLINE) ───────────────────────────────────────────────
+	//
+	// A resolved lock entry whose ref/state lag its commit: written by an older
+	// binary whose update floated the commit but left the pre-float ref (and kept
+	// migrated entries "unresolved"). Nothing resolves or fetches from ref, but
+	// describe/sources report it as provenance, so it is actionable drift. Doctor
+	// only reports it; `auto skill update <name>` rewrites it.
+	lockIdentityItems, lerr := lockIdentityStaleItems(env)
+	if lerr != nil {
+		checks = append(checks, map[string]any{
+			"code":    "lock_identity_scan",
+			"ok":      false,
+			"message": "lock identity scan failed: " + lerr.Error(),
+			"hint":    "ensure .auto/skills/lock.json is readable and valid",
+		})
+	} else if len(lockIdentityItems) > 0 {
+		actionableDrift = true
+	}
+
 	configOK := true
 	for _, check := range checks {
 		if v, _ := check["ok"].(bool); !v {
@@ -672,7 +691,49 @@ func doctorReport(env skill.Env) (map[string]any, error) {
 		"collisions":       collisionItems,
 		"shadowed":         shadowedItems,
 		"stale_skill_refs": staleItems,
+		"lock_identity":    lockIdentityItems,
 	}, nil
+}
+
+// lockIdentityStaleItems lists standalone lock.json skill entries whose ref or
+// state no longer match their resolved commit (skill.LockEntry.IdentityStale),
+// sorted by name. Plugin entries and members are skipped: every plugin writer
+// sets ref == commit, and members cannot be updated on their own. A missing
+// lock yields no items.
+func lockIdentityStaleItems(env skill.Env) ([]map[string]any, error) {
+	items := []map[string]any{}
+	data, err := os.ReadFile(env.LockPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return items, nil
+	}
+	if err != nil {
+		return items, err
+	}
+	lock, err := skill.ParseLock(data)
+	if err != nil {
+		return items, err
+	}
+	names := make([]string, 0, len(lock.Skills))
+	for name := range lock.Skills {
+		if e := lock.Skills[name]; e.Plugin == "" && e.IdentityStale() {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		e := lock.Skills[name]
+		items = append(items, map[string]any{
+			"code":    "lock_identity_stale",
+			"name":    name,
+			"path":    "skills." + name,
+			"ref":     e.Ref,
+			"commit":  e.Commit,
+			"state":   e.State,
+			"message": fmt.Sprintf("lock entry %q has ref %q and state %q but commit %s; ref must equal commit and state must be \"resolved\"", name, e.Ref, e.State, e.Commit),
+			"hint":    fmt.Sprintf("run `auto skill update %s` to rewrite ref/state (a floating version also advances to the newest upstream commit)", name),
+		})
+	}
+	return items, nil
 }
 
 // foreignCollisions filters verdicts to foreign dirs whose name is in the
@@ -800,6 +861,13 @@ func writeDoctorText(w io.Writer, report map[string]any) {
 		for _, it := range items {
 			fmt.Fprintf(w, "  ! %v: %v shadows %v — run `auto skill remove %v --vendored` to keep the local copy, or `auto skill remove %v --local` to use the vendored one\n",
 				it["name"], it["authored_path"], it["source"], it["name"], it["name"])
+		}
+	}
+
+	if items, ok := report["lock_identity"].([]map[string]any); ok {
+		fmt.Fprintf(w, "lock identity (ref/state lag commit): %d\n", len(items))
+		for _, it := range items {
+			fmt.Fprintf(w, "  ! %v: ref=%q state=%q commit=%v — %v\n", it["name"], it["ref"], it["state"], it["commit"], it["hint"])
 		}
 	}
 

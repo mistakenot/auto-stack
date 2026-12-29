@@ -1,0 +1,21 @@
+{"timestamp":"2026-01-02T00:00:00.000Z","type":"session_meta","payload":{"id":"00000000-0000-4000-8000-00000000e001","timestamp":"2026-01-02T00:00:00.000Z","cwd":"/work/project","originator":"codex_exec","cli_version":"0.133.0","source":"exec","model_provider":"openai","git":{"commit_hash":"0000000000000000000000000000000000000000","branch":"main","repository_url":"https://x-access-token:fake-token-do-not-use@example.invalid/org/repo.git"}}}
+{"timestamp":"2026-01-02T00:00:01.000Z","type":"turn_context","payload":{"turn_id":"turn_e001","cwd":"/work/project","model":"model-1","effort":"medium","approval_policy":"never","sandbox_policy":{"type":"workspace-write"}}}
+{"timestamp":"2026-01-02T00:00:01.100Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn_e001","model_context_window":200000}}
+{"timestamp":"2026-01-02T00:00:01.200Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"<permissions instructions> harness text"}]}}
+{"timestamp":"2026-01-02T00:00:01.300Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context> injected"}]}}
+{"timestamp":"2026-01-02T00:00:01.400Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first real prompt"}]}}
+{"timestamp":"2026-01-02T00:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":null}}
+{"timestamp":"2026-01-02T00:00:02.100Z","type":"a_line_type_from_the_future","payload":{"anything":true}}
+{"timestamp":"2026-01-02T00:00:02.200Z","type":"response_item","payload":{"type":"an_item_type_from_the_future","value":1}}
+{"timestamp":"2026-01-02T00:00:02.300Z","type":"response_item","payl
+{"timestamp":"2026-01-02T00:00:03.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"false\"}","call_id":"call_e001"}}
+{"timestamp":"2026-01-02T00:00:03.500Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_e001","output":"Command: false\nChunk ID: chunk\nWall time: 0.1 seconds\nProcess exited with code 1\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-01-02T00:00:04.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":10,"reasoning_output_tokens":2,"total_tokens":110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":10,"reasoning_output_tokens":2,"total_tokens":110},"model_context_window":200000}}}
+{"timestamp":"2026-01-02T00:00:04.500Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"first answer"}]}}
+{"timestamp":"2026-01-02T00:00:05.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn_e001","last_agent_message":"first answer","duration_ms":4000}}
+{"timestamp":"2026-01-02T00:00:06.000Z","type":"compacted","payload":{"message":"summary of earlier history","replacement_history":[{"type":"message","role":"user","content":[{"type":"input_text","text":"must not become a Message"}]}]}}
+{"timestamp":"2026-01-02T06:00:00.000Z","type":"turn_context","payload":{"turn_id":"turn_e002","cwd":"/work/project","model":"model-1","effort":"xhigh","approval_policy":"never","sandbox_policy":{"type":"workspace-write"}}}
+{"timestamp":"2026-01-02T06:00:00.100Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn_e002","model_context_window":200000}}
+{"timestamp":"2026-01-02T06:00:00.200Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"prompt after a resume, six hours later"}]}}
+{"timestamp":"2026-01-02T06:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"cached_input_tokens":140,"output_tokens":30,"reasoning_output_tokens":6,"total_tokens":330},"last_token_usage":{"input_tokens":200,"cached_input_tokens":100,"output_tokens":20,"reasoning_output_tokens":4,"total_tokens":220},"model_context_window":200000}}}
+{"timestamp":"2026-01-02T06:00:03.000Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn_e002","reason":"interrupted"}}

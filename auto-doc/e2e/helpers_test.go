@@ -124,15 +124,13 @@ func runRaw(t *testing.T, cwd string, command string, args ...string) {
 
 func extractCurrentHashes(t *testing.T, fixOutput string) (docHash, scopeHash string) {
 	t.Helper()
-	docRe := regexp.MustCompile(`current doc hash:\s+([0-9a-f]{8})`)
-	scopeRe := regexp.MustCompile(`current scope hash:\s+([0-9a-f]{8})`)
-
-	docMatch := docRe.FindStringSubmatch(fixOutput)
-	scopeMatch := scopeRe.FindStringSubmatch(fixOutput)
-	if len(docMatch) != 2 || len(scopeMatch) != 2 {
-		t.Fatalf("could not extract current hashes from output:\n%s", fixOutput)
+	// The LINK STALE line prints the full new tag for an inline tag.
+	re := regexp.MustCompile(`hand-edit tag to \[autodoc\([0-9a-f]{8}@([0-9a-f]{8}), ([0-9a-f]{8})\)\]`)
+	m := re.FindStringSubmatch(fixOutput)
+	if len(m) != 3 {
+		t.Fatalf("could not extract the new tag from output:\n%s", fixOutput)
 	}
-	return docMatch[1], scopeMatch[1]
+	return m[1], m[2]
 }
 
 func rewriteAutodocTag(t *testing.T, filePath, docID, docHash, scopeHash string) {

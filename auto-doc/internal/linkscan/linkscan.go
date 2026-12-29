@@ -98,20 +98,11 @@ func ScanFiles(rootDir string) (ScanResult, error) {
 		return result, fmt.Errorf("abs root: %w", err)
 	}
 
-	// Untracked (but not git-ignored) files count too, so a freshly written
-	// tag or .autodoc is checked before it is staged.
-	cmd := exec.Command("git", "-C", absRoot, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-	out, err := cmd.Output()
+	rels, err := ListRepoFiles(absRoot)
 	if err != nil {
-		return result, fmt.Errorf("git ls-files: %w", err)
+		return result, err
 	}
-
-	seen := make(map[string]bool)
-	for rel := range strings.SplitSeq(string(out), "\x00") {
-		if rel == "" || seen[rel] {
-			continue
-		}
-		seen[rel] = true
+	for _, rel := range rels {
 		if shouldIgnorePath(rel) {
 			continue
 		}
@@ -136,44 +127,68 @@ func ScanFiles(rootDir string) (ScanResult, error) {
 			ScanFolderLinkFile(fullPath, data, &result)
 			continue
 		}
-
-		lines := strings.Split(string(data), "\n")
-		for i, line := range lines {
-			if !strings.Contains(line, "[autodoc(") {
-				continue
-			}
-
-			// Try strict match first — valid autodoc tag with hex8 triplet
-			match := strictTagRegex.FindStringSubmatch(line)
-			if len(match) == 4 {
-				rawTag := strictTagRegex.FindString(line)
-				result.Tags = append(result.Tags, Tag{
-					FilePath:  fullPath,
-					Line:      i + 1,
-					DocId:     match[1],
-					DocHash:   match[2],
-					ScopeHash: match[3],
-					RawTag:    rawTag,
-					ScopeKind: ScopeKindIndent,
-				})
-				continue
-			}
-
-			// Only flag as malformed if it looks like an attempted real tag —
-			// contains @ (suggesting docId@docHash format was tried).
-			// This avoids flagging descriptive mentions like [autodoc()] or
-			// [autodoc(...)] in comments and string literals.
-			if malformedCandidateRegex.MatchString(line) {
-				result.Malformed = append(result.Malformed, MalformedTag{
-					FilePath: fullPath,
-					Line:     i + 1,
-					RawText:  strings.TrimRight(line, "\r"),
-				})
-			}
-		}
+		ScanSourceFile(fullPath, data, &result)
 	}
 
 	return result, nil
+}
+
+// ListRepoFiles returns the repo-relative, slash-separated paths of git-tracked
+// and untracked-but-not-ignored files under absRoot, deduplicated. Untracked
+// files count so a freshly written tag or .autodoc is checked before staging.
+func ListRepoFiles(absRoot string) ([]string, error) {
+	cmd := exec.Command("git", "-C", absRoot, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git ls-files: %w", err)
+	}
+	seen := make(map[string]bool)
+	rels := make([]string, 0)
+	for rel := range strings.SplitSeq(string(out), "\x00") {
+		if rel == "" || seen[rel] {
+			continue
+		}
+		seen[rel] = true
+		rels = append(rels, rel)
+	}
+	return rels, nil
+}
+
+// ScanSourceFile appends the inline tags (and malformed tag attempts) found in
+// one source file's content to result.
+func ScanSourceFile(fullPath string, data []byte, result *ScanResult) {
+	for i, line := range strings.Split(string(data), "\n") {
+		if !strings.Contains(line, "[autodoc(") {
+			continue
+		}
+
+		// Try strict match first — valid autodoc tag with hex8 triplet
+		match := strictTagRegex.FindStringSubmatch(line)
+		if len(match) == 4 {
+			result.Tags = append(result.Tags, Tag{
+				FilePath:  fullPath,
+				Line:      i + 1,
+				DocId:     match[1],
+				DocHash:   match[2],
+				ScopeHash: match[3],
+				RawTag:    strictTagRegex.FindString(line),
+				ScopeKind: ScopeKindIndent,
+			})
+			continue
+		}
+
+		// Only flag as malformed if it looks like an attempted real tag —
+		// contains @ (suggesting docId@docHash format was tried).
+		// This avoids flagging descriptive mentions like [autodoc()] or
+		// [autodoc(...)] in comments and string literals.
+		if malformedCandidateRegex.MatchString(line) {
+			result.Malformed = append(result.Malformed, MalformedTag{
+				FilePath: fullPath,
+				Line:     i + 1,
+				RawText:  strings.TrimRight(line, "\r"),
+			})
+		}
+	}
 }
 
 // ComputeScopeHash computes the scope hash for a tag in filePath at tagLine.

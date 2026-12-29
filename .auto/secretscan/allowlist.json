@@ -1,0 +1,52 @@
+{
+  "entries": [
+    {
+      "rule": "credential-url",
+      "path": ".auto/reflect/events/services-2026-06-29-51d47a9a.jsonl",
+      "fingerprint": "35c2892f02c9215c",
+      "reason": "truncated quote of a token prefix (\"github_pat_\" plus six characters and \"...\"): not a usable credential; whether to scrub it from history is triaged by the audit, auto-c63d.6"
+    },
+    {
+      "rule": "credential-url",
+      "path": "auto-reflect/experiments/retrieval-eval/data/corpus/rules.snapshot.json",
+      "fingerprint": "35c2892f02c9215c",
+      "reason": "truncated quote of a token prefix (\"github_pat_\" plus six characters and \"...\"): not a usable credential; whether to scrub it from history is triaged by the audit, auto-c63d.6"
+    },
+    {
+      "rule": "credential-url",
+      "path": "docs/tasks/021-auto-bus-standard/solution.md",
+      "fingerprint": "35c2892f02c9215c",
+      "reason": "truncated quote of a token prefix (\"github_pat_\" plus six characters and \"...\"): not a usable credential; whether to scrub it from history is triaged by the audit, auto-c63d.6"
+    },
+    {
+      "rule": "github-token",
+      "path": "auto-etl/cmd/codexscrub/main_test.go",
+      "fingerprint": "03aafb028d538b06",
+      "reason": "invented scrubber test input: ghp_ followed by the alphabet and the digits 0-9, not a real token"
+    },
+    {
+      "rule": "generic-secret-assignment",
+      "path": "auto-mail/mail/mail_test.go",
+      "fingerprint": "2fcf140f381bc8be",
+      "reason": "invented test constant (a sender-controlled marker string), not a credential"
+    },
+    {
+      "rule": "credential-url",
+      "path": "auto-reflect/internal/gitutil/git_test.go",
+      "fingerprint": "77f003c50e4acbb7",
+      "reason": "invented test value (an alphanumeric run or ghp_abc123-style stand-in), not a real credential"
+    },
+    {
+      "rule": "credential-url",
+      "path": "auto-reflect/internal/gitutil/git_test.go",
+      "fingerprint": "a4bd1f2abc7402cd",
+      "reason": "invented test value (an alphanumeric run or ghp_abc123-style stand-in), not a real credential"
+    },
+    {
+      "rule": "credential-url",
+      "path": "auto-shared/git/normalize_test.go",
+      "fingerprint": "c25547ecfbb0d3b4",
+      "reason": "invented test value (an alphanumeric run or ghp_abc123-style stand-in), not a real credential"
+    }
+  ]
+}

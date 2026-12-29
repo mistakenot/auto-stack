@@ -10,6 +10,10 @@ auto-cli/auto
 **/.tmp/
 **/testdata/
 !auto-graph/testdata/
+!auto-etl/internal/parser/testdata/
+!auto-etl/internal/parser/testdata/**
+!auto-etl/cmd/testdata/
+!auto-etl/cmd/testdata/**
 !auto-graph/e2e/testdata/
 !auto-reflect/internal/rules/testdata/
 !auto-reflect/internal/rules/testdata/**
@@ -18,6 +22,9 @@ auto-cli/auto
 !auto-plan/internal/*/testdata/**
 !auto-plan/e2e/testdata/
 !auto-plan/e2e/testdata/**
+!auto-doc/e2e/testdata/
+!auto-doc/e2e/testdata/**
+!auto-watch/internal/testutil/fakegithub/testdata/
 
 # Credentials and secrets
 *.env
@@ -41,6 +48,8 @@ credentials.json
 __pycache__/
 .venv/
 .pytest_cache/
+# Per-test evidence the harness scenarios save (run lists, event dumps, ...)
+harness/.evidence/
 
 # Agent/daemon run output
 jobs/

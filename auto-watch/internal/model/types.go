@@ -15,6 +15,13 @@ type GlobalConfig = sharedconfig.ProjectsConfig
 
 type ProjectRef = sharedconfig.ProjectRef
 
+// TaskTypes and TriggerTypes are the closed vocabularies of TaskDef.Type and
+// TriggerDef.Type. Validation, the CLI and its help all read them from here.
+var (
+	TaskTypes    = []string{"bash", "claude"}
+	TriggerTypes = []string{"cron", "file_created"}
+)
+
 type ProjectConfig struct {
 	ID       string                `json:"id"`
 	Tasks    map[string]TaskDef    `json:"tasks"`
@@ -25,6 +32,18 @@ type TaskDef struct {
 	Type    string `json:"type"`
 	Command string `json:"command,omitempty"`
 	Prompt  string `json:"prompt,omitempty"`
+	// Backend names the execution Backend this task runs on (e.g. "tmux"). Empty
+	// means the default Backend ("tmux"), so existing configs are unchanged.
+	Backend string `json:"backend,omitempty"`
+	// Timeout is a Go duration string (e.g. "30m") bounding a run; empty means
+	// the 2h default. Validated with time.ParseDuration and must be > 0.
+	Timeout string `json:"timeout,omitempty"`
+	// Readonly runs a claude task in the Project's primary checkout with every
+	// file in it, .git included, read-only, instead of in a worktree of its own.
+	Readonly bool `json:"readonly,omitempty"`
+	// Writable lists folders, relative to the repo root, that a Readonly task
+	// may still write to. A folder need not exist when the config is validated.
+	Writable []string `json:"writable,omitempty"`
 }
 
 type TriggerDef struct {
@@ -43,6 +62,10 @@ type FileSnapshotRecord struct {
 	FirstSeenAt time.Time `json:"first_seen_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }
+
+// DefaultBackend is the Backend a run uses when none is recorded. It mirrors
+// backend.DefaultBackendName; legacy runs read back with this Backend.
+const DefaultBackend = "tmux"
 
 type RunState string
 
@@ -73,6 +96,35 @@ type RunRecord struct {
 	CompletedAt  time.Time `json:"completed_at,omitzero"`
 	ExitCode     *int      `json:"exit_code,omitempty"`
 	ErrorMessage string    `json:"error_message,omitempty"`
+	// Backend is the execution Backend the run was started on. Legacy rows read
+	// back as "tmux".
+	Backend string `json:"backend,omitempty"`
+	// BackendTarget is the Backend-specific target (a Binding's Target, e.g. the
+	// tmux session name). Legacy rows read back as the session name.
+	BackendTarget string `json:"backend_target,omitempty"`
+	// DeadlineAt is started_at + the run's timeout, fixed when the run starts.
+	// Null on legacy rows.
+	DeadlineAt *time.Time `json:"deadline_at,omitempty"`
+	// FailureReason classifies a failed run (set in a later phase).
+	FailureReason string `json:"failure_reason,omitempty"`
+	// AgentSessionID is the Session id the daemon assigned to the agent this
+	// run launched (`claude --session-id`), so a run row links to its Session
+	// on any Backend. Empty for bash runs and rows written before v4.
+	AgentSessionID string `json:"agent_session_id,omitempty"`
+}
+
+// OwedFireRecord is a Trigger fire that was recorded but could not be dispatched
+// this tick — because the TaskDef was deduped, backed off, or its Start failed —
+// on a cursor-advancing Trigger (file_created, or a branch-changed cron) whose
+// snapshot/cursor moved on regardless. It is coalesced per (Project, Trigger,
+// TaskDef): the first reason and time are kept so repeated skips never pile up.
+// The daemon drains owed fires at the start of each Project's evaluation.
+type OwedFireRecord struct {
+	ProjectID   string    `json:"project_id"`
+	TriggerID   string    `json:"trigger_id"`
+	TaskID      string    `json:"task_id"`
+	Reason      string    `json:"reason"`
+	FirstOwedAt time.Time `json:"first_owed_at"`
 }
 
 type TriggerStateRecord struct {
@@ -103,6 +155,9 @@ type DoctorCheck struct {
 	Message     string `json:"message"`
 	Remediation string `json:"remediation,omitempty"`
 	Details     string `json:"details,omitempty"`
+	// Errors lists every validation error behind a failing check, when the
+	// check validates a config file.
+	Errors []ValidationError `json:"errors,omitempty"`
 }
 
 type HealthIssue struct {
@@ -110,6 +165,7 @@ type HealthIssue struct {
 	Severity    string `json:"severity"`
 	Message     string `json:"message"`
 	ProjectID   string `json:"project_id,omitempty"`
+	TriggerID   string `json:"trigger_id,omitempty"`
 	TaskID      string `json:"task_id,omitempty"`
 	ResourceKey string `json:"resource_key,omitempty"`
 	RunID       int64  `json:"run_id,omitempty"`

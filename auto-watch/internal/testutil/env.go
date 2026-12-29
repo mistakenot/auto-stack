@@ -119,3 +119,39 @@ func (e *Env) runGit(repoRoot string, args ...string) {
 		e.t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 	}
 }
+
+// PrivateTmux points every tmux command this test runs (in process or in a
+// child) at a tmux server of the test's own, and kills that server when the
+// test ends. Call it before anything starts a session.
+//
+// TMUX must be cleared as well as TMUX_TMPDIR: tmux prefers the socket named
+// in TMUX, so a test run from inside a tmux pane would otherwise create its
+// sessions on, and tear down, the developer's live server.
+//
+// It is an Env method, called after NewEnv, on purpose: a session takes PATH
+// from the server, and the server starts with the first session, so BinDir
+// must already be first on PATH or a test's stub executables would lose to the
+// real ones.
+func (e *Env) PrivateTmux() {
+	e.t.Helper()
+	// Not t.TempDir(): its path carries the test name and can exceed the
+	// length limit of a unix socket path.
+	dir, err := os.MkdirTemp("", "awtmux")
+	if err != nil {
+		e.t.Fatalf("create private tmux dir: %v", err)
+	}
+	e.t.Setenv("TMUX_TMPDIR", dir)
+	for _, name := range []string{"TMUX", "TMUX_PANE"} {
+		e.t.Setenv(name, "") // registers the restore
+		if err := os.Unsetenv(name); err != nil {
+			e.t.Fatalf("unset %s: %v", name, err)
+		}
+	}
+	// The socket a bare `tmux` now resolves to. Cleanup names it outright, so
+	// it can only ever reach the private server.
+	socket := filepath.Join(dir, fmt.Sprintf("tmux-%d", os.Getuid()), "default")
+	e.t.Cleanup(func() {
+		_ = exec.Command("tmux", "-S", socket, "kill-server").Run()
+		_ = os.RemoveAll(dir)
+	})
+}

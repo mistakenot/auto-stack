@@ -91,7 +91,7 @@ func TestEtlRunFlagsPreserved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("auto etl run --help: %v", err)
 	}
-	for _, flag := range []string{"--input", "--output", "--full", "--only", "--repo-path", "--since"} {
+	for _, flag := range []string{"--input", "--codex-input", "--agent", "--output", "--full", "--only", "--repo-path", "--since"} {
 		if !strings.Contains(out, flag) {
 			t.Errorf("auto etl run --help: missing flag %q; got:\n%s", flag, out)
 		}

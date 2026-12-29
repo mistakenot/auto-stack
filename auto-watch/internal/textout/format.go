@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/mistakenot/auto-watch/internal/model"
@@ -36,10 +39,20 @@ func Preview(value string) string {
 	return value[:77] + "..."
 }
 
+// listIndex matches the index that ends the path of a list entry.
+var listIndex = regexp.MustCompile(`\[\d+\]$`)
+
 func FormatValidationErrors(errs []model.ValidationError) string {
 	lines := make([]string, 0, len(errs))
 	for _, err := range errs {
-		line := fmt.Sprintf("%s (%s.%s): %s", err.Code, err.Path, err.Field, err.Message)
+		// A path that already ends in the field (for example $.default_backend,
+		// or $.triggers.daily.tasks[1]) is printed as is, not with the field
+		// repeated.
+		location := err.Path
+		if err.Field != "" && err.Path != err.Field && !strings.HasSuffix(listIndex.ReplaceAllString(err.Path, ""), "."+err.Field) {
+			location = err.Path + "." + err.Field
+		}
+		line := fmt.Sprintf("%s (%s): %s", err.Code, location, err.Message)
 		if err.Value != nil {
 			line += fmt.Sprintf(" [value=%v]", err.Value)
 		}
@@ -63,13 +76,36 @@ func FormatEventLine(event *model.EventRecord) string {
 	if event.TaskID != "" {
 		parts = append(parts, "task="+event.TaskID)
 	}
+	if event.RunID != nil {
+		parts = append(parts, "run="+strconv.FormatInt(*event.RunID, 10))
+	}
 	keys := make([]string, 0, len(event.Metadata))
 	for key := range event.Metadata {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		parts = append(parts, fmt.Sprintf("%s=%v", key, event.Metadata[key]))
+		parts = append(parts, key+"="+formatMetaValue(event.Metadata[key]))
+	}
+	if event.Message != "" {
+		parts = append(parts, fmt.Sprintf("msg=%q", event.Message))
 	}
 	return strings.Join(parts, " ")
+}
+
+// formatMetaValue renders one Event metadata value for a journal line. A nil
+// value, or a nil pointer, prints as `null` (never a 0x… address); a non-nil
+// pointer is dereferenced to its pointee so an *int reads as its number.
+func formatMetaValue(value any) string {
+	if value == nil {
+		return "null"
+	}
+	rv := reflect.ValueOf(value)
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return "null"
+		}
+		return fmt.Sprintf("%v", rv.Elem().Interface())
+	}
+	return fmt.Sprintf("%v", value)
 }

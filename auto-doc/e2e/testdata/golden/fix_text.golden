@@ -1,0 +1,26 @@
+auto doc fix: one line per to-do (location → action); counts and workflow are at the end.
+
+DOC STALE   docs/notes.md  → review title and summary against the content, then run: auto doc fixed docs/notes.md
+
+REVIEW docs/greeting.md  (2 stale link(s): read it once, against all of these changes)
+LINK STALE  src/both.ts:1  → review docs/greeting.md, then hand-edit tag to [autodoc(c58c9c4b@e31e080a, 1fd6595b)] (do not run auto doc fixed on this file)
+  why: doc and code changed since the tag was written; tag was [autodoc(c58c9c4b@9ae71ec8, 6c549fbf)]
+  diff: c=$(git log -1 --format=%h -S'[autodoc(c58c9c4b@9ae71ec8, 6c549fbf)]' -- src/both.ts) && git diff $c -- src/both.ts docs/greeting.md
+LINK STALE  src/doc.ts:1  → review docs/greeting.md, then hand-edit tag to [autodoc(c58c9c4b@e31e080a, 890c6018)] (do not run auto doc fixed on this file)
+  why: doc changed since the tag was written; tag was [autodoc(c58c9c4b@9ae71ec8, 890c6018)]
+  diff: c=$(git log -1 --format=%h -S'[autodoc(c58c9c4b@9ae71ec8, 890c6018)]' -- src/doc.ts) && git diff $c -- docs/greeting.md
+
+REVIEW docs/other.md  (2 stale link(s): read it once, against all of these changes)
+LINK STALE  pkg/.autodoc:1  → review docs/other.md, then run: auto doc fixed pkg/.autodoc
+  why: code under pkg/ changed since the tag was written; tag was [autodoc(0a1b2c3d@16b2d996, 8699d0b0)]
+  diff: c=$(git log -1 --format=%h -S'[autodoc(0a1b2c3d@16b2d996, 8699d0b0)]' -- pkg/.autodoc) && git diff $c -- pkg/
+LINK STALE  src/scope.ts:1  → review docs/other.md, then hand-edit tag to [autodoc(0a1b2c3d@16b2d996, 45a1a286)] (do not run auto doc fixed on this file)
+  why: code changed since the tag was written; tag was [autodoc(0a1b2c3d@16b2d996, 0e4d8943)]
+  diff: c=$(git log -1 --format=%h -S'[autodoc(0a1b2c3d@16b2d996, 0e4d8943)]' -- src/scope.ts) && git diff $c -- src/scope.ts
+
+FOLDER LINK (optional): src/ (doc c58c9c4b, 2 files) could use one .autodoc instead of inline tags; list: auto doc fix --json; how: auto doc quickstart
+
+Summary: 1 stale doc(s), 4 stale link(s) across 2 doc(s) to review
+Workflow: review the doc against the change → edit the doc if needed → auto doc fixed <doc.md> → refresh links (hand-edit inline tags to the printed tag; auto doc fixed <folder>/.autodoc for folder links) → rerun auto doc fix until clean
+auto doc fixed accepts Markdown docs and .autodoc files only; inline tags are edited by hand. After docs change: auto doc agents
+Guide: auto doc quickstart

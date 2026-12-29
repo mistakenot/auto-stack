@@ -20,6 +20,7 @@ from harness.scenarios.event_flow import EventFlowScenario
 from harness.scenarios.lock_flow import LockFlowScenario
 from harness.scenarios.mail_flow import MailFlowScenario
 from harness.scenarios.skill_remote import SkillRemoteScenario
+from harness.scenarios.watch_flow import WatchFlowScenario
 
 # Registry of available scenarios. Adding a scenario is one line here plus its
 # module + compose dir — nothing else in the CLI changes.
@@ -28,6 +29,7 @@ SCENARIOS: dict[str, type[Scenario]] = {
     "event-flow": EventFlowScenario,
     "mail-flow": MailFlowScenario,
     "lock-flow": LockFlowScenario,
+    "watch-flow": WatchFlowScenario,
 }
 
 

@@ -52,7 +52,7 @@ Problems:
 
 - Run `auto doc quickstart` before first use to learn the workflow.
 - Search docs with `auto doc search keyword <query>`.
-- Check doc freshness with `auto doc stale`, fix issues with `auto doc fix`.
+- Check doc and code-doc link freshness: run `auto doc fix` and follow each entry's action (`auto doc fixed` takes Markdown docs and .autodoc files only).
 - Link code to docs with `[autodoc()]` tags, or one `.autodoc` file per folder — run `auto doc quickstart` for details.
 
 **auto-eval/docs**

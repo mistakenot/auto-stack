@@ -114,13 +114,9 @@ func serializeWithLineEnding(doc *Doc, lineEnding string) string {
 	}
 	sb.WriteString("---")
 	sb.WriteString(lineEnding)
-	if doc.Body != "" {
-		body := strings.ReplaceAll(doc.Body, "\r\n", "\n")
-		if lineEnding != "\n" {
-			body = strings.ReplaceAll(body, "\n", lineEnding)
-		}
-		sb.WriteString(body)
-	}
+	// The body is written byte for byte: rewriting its line endings would
+	// corrupt mixed-ending text and binary content (auto-6aon).
+	sb.WriteString(doc.Body)
 	return sb.String()
 }
 
@@ -149,6 +145,17 @@ func ComputeHash(doc *Doc) string {
 	return hex.EncodeToString(sum[:])[:8]
 }
 
+// FirstLineEnding returns "\r\n" when the first line of data ends in CRLF,
+// else "\n". New lines written into a file (such as a front matter block)
+// follow its first line; existing lines keep their own endings.
+func FirstLineEnding(data []byte) string {
+	s := string(data)
+	if i := strings.Index(s, "\n"); i > 0 && s[i-1] == '\r' {
+		return "\r\n"
+	}
+	return "\n"
+}
+
 // UpdateHash reads a file, computes the correct hash, and writes it back.
 func UpdateHash(path string) error {
 	data, err := os.ReadFile(path)
@@ -158,10 +165,5 @@ func UpdateHash(path string) error {
 
 	doc := Parse(string(data))
 	doc.Hash = ComputeHash(&doc)
-	lineEnding := "\n"
-	if strings.Contains(string(data), "\r\n") {
-		lineEnding = "\r\n"
-	}
-
-	return os.WriteFile(path, []byte(serializeWithLineEnding(&doc, lineEnding)), 0o644)
+	return os.WriteFile(path, []byte(serializeWithLineEnding(&doc, FirstLineEnding(data))), 0o644)
 }

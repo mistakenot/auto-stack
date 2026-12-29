@@ -48,8 +48,8 @@ Output:
 ## Checking & Fixing
 
 ### ` + "`auto doc stale`" + `
-List files where the hash doesn't match content, or files missing frontmatter.
-Exit code 0 = all clean, 1 = stale files found.
+Quick check: list docs whose hash doesn't match content or that miss frontmatter, and count stale code-doc links.
+Exit code 0 = all clean, 1 = stale docs or link issues found. For what to do about each, run ` + "`auto doc fix`" + `.
 Uses the same recursive discovery set and unified repo-root tree output as ` + "`auto doc tree`" + `.
 
 ` + "```" + `
@@ -57,15 +57,22 @@ auto doc stale
 ` + "```" + `
 
 ### ` + "`auto doc fix`" + `
-Output instructions for an AI agent to fix all documentation issues (missing frontmatter, stale hashes, default titles).
+List every doc and code-doc link issue, one self-contained line per to-do (location → action), e.g.:
 
 ` + "```" + `
-auto doc fix
+DOC STALE   docs/other.md  → review title and summary against the content, then run: auto doc fixed docs/other.md
+LINK STALE  pkg/.autodoc:1  → review docs/other.md, then run: auto doc fixed pkg/.autodoc
+LINK STALE  src/greet.ts:1  → review docs/greeting.md, then hand-edit tag to [autodoc` + `(f7dde783@f920f1aa, 7041c8a4)] (do not run auto doc fixed on this file)
 ` + "```" + `
 
-### ` + "`auto doc fixed <filepath>`" + `
-Recalculate and write the hash for a single doc file. Also updates the search index if one exists.
-Given a ` + "`.autodoc`" + ` folder link file, it instead rewrites every tag in it to the current doc and folder hashes.
+` + "`grep STALE`" + ` gives the whole to-do list; the last four lines give the counts and the workflow.
+Stale links are grouped by doc, each with a ready-to-run diff, so each doc is reviewed once.
+Exit code 0 = clean, 1 = issues found (also with ` + "`--json`" + `).
+
+### ` + "`auto doc fixed <doc.md | folder/.autodoc>`" + `
+` + FixedAcceptsLine + `. For a doc, it writes the current hash (run it after reviewing the doc); it also updates the search index if one exists.
+Given a ` + "`.autodoc`" + ` folder link file, it rewrites every tag in it to the current doc and folder hashes.
+Inline tags in source files are edited by hand to the tag ` + "`auto doc fix`" + ` prints; ` + "`fixed`" + ` refuses source files and prints the correct tags.
 
 ` + "```" + `
 auto doc fixed docs/api/auth.md
@@ -102,8 +109,14 @@ auto doc fixed pkg/auth/.autodoc                                   # 3. write re
 auto doc fix                                                       # 4. verify clean
 ` + "```" + `
 
-When a folder link goes stale, review the folder's changes against the doc, update the
-doc if needed (then ` + "`auto doc fixed <doc>`" + `), and run ` + "`auto doc fixed <folder>/.autodoc`" + `.
+## Refreshing Links: the Workflow
+
+` + WorkflowLine + `
+
+1. Review the doc against the change (each ` + "`fix`" + ` entry prints a ready-to-run diff).
+2. Edit the doc if it no longer matches, then run ` + "`auto doc fixed <doc.md>`" + `.
+3. Refresh the links: hand-edit each inline tag to the tag ` + "`fix`" + ` prints; run ` + "`auto doc fixed <folder>/.autodoc`" + ` for folder links.
+4. Rerun ` + "`auto doc fix`" + ` until it reports no fixes needed.
 
 ## Agent Integration
 
@@ -158,9 +171,9 @@ Output:
 
 ` + "```" + `
 auto doc init                              # 1. Initialize project
-auto doc fix                               # 2. Get fix instructions
-auto doc fixed docs/getting-started.md     # 3. Fix individual files
-auto doc stale                             # 4. Verify all clean
+auto doc fix                               # 2. One line per to-do: location → action
+auto doc fixed docs/getting-started.md     # 3. After reviewing a doc (Markdown docs and .autodoc files only)
+auto doc fix                               # 4. Rerun until clean
 auto doc agents                            # 5. Update agent files
 auto doc search reindex                    # 6. Build search index
 auto doc search keyword "auth setup"       # 7. Search docs

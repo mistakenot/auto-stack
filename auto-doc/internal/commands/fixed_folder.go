@@ -54,11 +54,8 @@ func FixedFolderLink(filePath, rootDir, docsDir string, ignores []string) ([]Fol
 	var scan linkscan.ScanResult
 	linkscan.ScanFolderLinkFile(filePath, data, &scan)
 
-	lineEnding := "\n"
-	if strings.Contains(string(data), "\r\n") {
-		lineEnding = "\r\n"
-	}
-	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	// Split on "\n" only so each line keeps its own ending.
+	lines := strings.Split(string(data), "\n")
 
 	updates := make([]FolderLinkUpdate, 0)
 	problems := make([]string, 0)
@@ -80,11 +77,7 @@ func FixedFolderLink(filePath, rootDir, docsDir string, ignores []string) ([]Fol
 	}
 
 	if len(updates) > 0 {
-		updated := strings.Join(lines, "\n")
-		if lineEnding == "\r\n" {
-			updated = strings.ReplaceAll(updated, "\n", "\r\n")
-		}
-		if err := os.WriteFile(filePath, []byte(updated), 0o644); err != nil {
+		if err := os.WriteFile(filePath, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
 			return updates, err
 		}
 	}

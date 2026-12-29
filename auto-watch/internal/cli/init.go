@@ -9,6 +9,7 @@ import (
 	"github.com/mistakenot/auto-watch/internal/config"
 	"github.com/mistakenot/auto-watch/internal/gitx"
 	"github.com/mistakenot/auto-watch/internal/model"
+	"github.com/mistakenot/auto-watch/internal/textout"
 	"github.com/spf13/cobra"
 )
 
@@ -16,7 +17,14 @@ func newInitCmd(application *app.App) *cobra.Command {
 	var projectID string
 	cmd := &cobra.Command{
 		Use:   "init",
-		Short: "Initialize global and project-local autowatch config",
+		Short: "Register this repo with the daemon",
+		Long: `Register this repo with the daemon and create .auto/watch/project.json, with no
+tasks yet. Safe to repeat: existing config is kept. A running daemon picks the
+project up within a minute.
+
+Outside a git repo it only creates the machine-wide files in ~/.auto.`,
+		Example: `  auto watch init
+  auto watch init --project-id my-project`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			settingsPath, globalCfg, globalCreated, err := config.EnsureGlobalConfig()
 			if err != nil {
@@ -36,7 +44,7 @@ func newInitCmd(application *app.App) *cobra.Command {
 				fmt.Fprintln(cmd.OutOrStdout(), "Created host.json.")
 			}
 
-			repoRoot, err := gitx.FindRepoRoot(application.CWD)
+			repoRoot, err := gitx.FindRepoRoot(cmd.Context(), application.CWD)
 			if err != nil {
 				fmt.Fprintln(cmd.OutOrStdout(), "Project setup skipped: current directory is not inside a git repo.")
 				return nil //nolint:nilerr // intentionally skip project setup when not in a git repo
@@ -73,7 +81,7 @@ func newInitCmd(application *app.App) *cobra.Command {
 				return &ExitError{Code: 1, Err: err}
 			}
 
-			remote, err := gitx.OriginRemote(repoRoot)
+			remote, err := gitx.OriginRemote(cmd.Context(), repoRoot)
 			if err != nil {
 				return &ExitError{Code: 1, Err: err}
 			}
@@ -83,7 +91,7 @@ func newInitCmd(application *app.App) *cobra.Command {
 				Remote: remote,
 			})
 			if errs := config.ValidateGlobalConfig(globalCfg); len(errs) > 0 {
-				return &ExitError{Code: 1, Err: fmt.Errorf("global settings are invalid: %s", errs[0].Message)}
+				return &ExitError{Code: 1, Err: fmt.Errorf("the project registry %s is invalid; edit it to fix:\n%s", settingsPath, textout.FormatValidationErrors(errs))}
 			}
 			if err := config.SaveGlobalConfig(settingsPath, globalCfg); err != nil {
 				return &ExitError{Code: 1, Err: err}
@@ -97,6 +105,6 @@ func newInitCmd(application *app.App) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&projectID, "project-id", "", "project id to register")
+	cmd.Flags().StringVar(&projectID, "project-id", "", "id for this project: lowercase letters, digits and single hyphens (default: the folder name). Ignored if project.json already exists")
 	return cmd
 }

@@ -6,6 +6,10 @@ const (
 	TypeWatchTaskStarted   = "watch.task.started"
 	TypeWatchTaskCompleted = "watch.task.completed"
 	TypeWatchTaskFailed    = "watch.task.failed"
+	// TypeWatchTaskQuarantined is emitted once, by the failure that tips a
+	// TaskDef's consecutive-failure streak into quarantine. It carries the run
+	// that tipped it; message names the remediation.
+	TypeWatchTaskQuarantined = "watch.task.quarantined"
 )
 
 // WatchTaskData is the data-plane task lifecycle payload per §6.5.
@@ -17,6 +21,12 @@ type WatchTaskData struct {
 	ResourceKey string `json:"resource_key"`
 	Message     string `json:"message,omitempty"`
 	ExitCode    *int   `json:"exit_code,omitempty"`
+	// Reason classifies a failed run on watch.task.failed
+	// (exit_nonzero | session_lost | timed_out | start_failed | exit_unrecorded |
+	// backend_unavailable).
+	// It is omitempty, so watch.task.started / watch.task.completed payloads are
+	// unchanged.
+	Reason string `json:"reason,omitempty"`
 }
 
 // RunProvenance carries envelope provenance from a run record, keeping bus

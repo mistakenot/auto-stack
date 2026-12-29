@@ -437,7 +437,7 @@ func transformSession(raw *parser.ParsedSession, cfg Config) ([]model.AgentMessa
 		ID:                       raw.ID,
 		ParentSessionID:          raw.ParentSessionID,
 		HostID:                   cfg.HostID,
-		Agent:                    "claude",
+		Agent:                    raw.Agent,
 		SubagentName:             raw.SubagentName,
 		IsSubagent:               raw.IsSubagent,
 		Workspace:                raw.Workspace,
