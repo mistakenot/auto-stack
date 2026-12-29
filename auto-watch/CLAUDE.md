@@ -14,6 +14,15 @@ go test -race ./...
 
 The `rpcserver` conformance tests include a binary-tier fixture that builds `./cmd/autowatch` via `TestMain`. This requires the `go` toolchain and takes a few seconds on the first run.
 
+## Help, `docs` and `quickstart`
+
+An agent with only the binary must be able to manage scheduled agents. Its sources are `--help`, `auto watch quickstart` (short, by task) and `auto watch docs` (full reference). Change them with the behaviour:
+
+- Prose lives in `internal/cli/quickstart.md.tmpl` and `docs.md.tmpl`; the command reference in `docs` is each command's own `Long` and flags. `docs` must stay under 30,000 bytes, about what Claude's Bash tool shows of one output.
+- Allowed values come from the code's lists (`model.TaskTypes`, `model.TriggerTypes`, `daemon.FailureReasons`, the Backend registry), never typed by hand.
+- A new config field needs an entry in the field maps of `docs.go`; a new failure reason needs one in `failure_reasons.go`, which also supplies `next_step` in `run get --text`. `help_test.go` fails without them, for a command or flag with no text, for a JSON example that does not validate, and for a documented command that does not parse.
+- Error messages name the field, the bad value and the command or edit that fixes it (`errors_test.go`).
+
 ## Event relay
 
 The daemon runs an in-process `bus.Hub`. Connected RPC peers can call `bus.subscribe` (parameterless, broadcast-all) to receive hub events as JSON-RPC notifications. The hook-ingest endpoint (`HookIngest`) validates, stamps `hostId` (overwrite-always), broadcasts the raw event, derives `doc.changed` for registered projects, and broadcasts each derived event. `ctl.*` events relay only when `--ctl-events` is on; data-plane events always relay. Slow subscribers are dropped (connection closed) — the hub never blocks.
@@ -149,7 +158,7 @@ The `run` resource exposes stored runs. **JSON by default**, `--text` for a huma
 
 The daemon writes `~/.auto/watch/heartbeat.json` (`config.HeartbeatPath()`) at the end of **every** tick: `{pid, last_tick_at, last_ok_tick_at, last_error}`. That includes the single tick of `auto watch start --once`. `last_ok_tick_at` advances only on a successful tick, so a daemon that systemctl still reports active but is wedged (failing every tick) shows a stale value — health, not systemctl, is the source of truth. The write is atomic (temp + rename).
 
-`auto watch health` reports runtime warnings (JSON by default, `--json` explicit; exits non-zero when any issue is present). Alongside the existing `old_running_run` / `old_pending_run` / repeated-failure / dedup checks it now reports:
+`auto watch health` reports runtime warnings (text by default, `--json` for JSON; exits non-zero when any issue is present). Alongside the existing `old_running_run` / `old_pending_run` / repeated-failure / dedup checks it now reports:
 
 - `stale_heartbeat` — the heartbeat file is missing/unreadable, or no successful tick has been recorded in over 3 minutes (carries the age and `last_error`).
 - `low_disk` — under 1 GiB free on the filesystem holding `~/.auto/watch` (a past crash-loop cause).
@@ -219,11 +228,13 @@ Locks are out of scope: interactive Workers hold them with no run row. The timin
 ```bash
 auto watch run list --state failed        # find the failed run id
 auto watch run get <id>                    # inspect reason, exit_code, binding, output_tail
-# then read the full captured output:
+# then read the full captured output (for claude: its errors, then the final answer once the run has ended):
 cat "$(auto watch run get <id> | jq -r .output_path)"
+# claude runs: every message, also while the run is live
+tail -f "$(auto watch run get <id> | jq -r .runtime_dir)/claude-stream.jsonl"
 ```
 
-`run get` carries `output_tail` for a quick look and `output_path` for the full captured stdout/stderr; `failure_reason` and `exit_code` classify what went wrong.
+`auto watch run get <id> --text` also prints `next_step` for the failure reason. `run get` carries `output_tail` for a quick look and `output_path` for the full output; `failure_reason` and `exit_code` classify what went wrong.
 
 ## Fake GitHub for tests
 

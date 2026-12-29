@@ -38,6 +38,12 @@ const defaultRetentionDays = 7
 // fall back to started_at + defaultRunTimeout.
 const defaultRunTimeout = 2 * time.Hour
 
+// DefaultRunTimeout and DefaultRetentionDays are the defaults the CLI documents.
+const (
+	DefaultRunTimeout    = defaultRunTimeout
+	DefaultRetentionDays = defaultRetentionDays
+)
+
 // lostGrace is how long a run with no recorded exit and no live session is given
 // before it is reaped as session_lost, so a run that just started (or a briefly
 // slow backend manager) is not reaped by mistake.
@@ -60,6 +66,19 @@ const (
 	// neither observed nor stopped.
 	reasonBackendUnavailable = "backend_unavailable"
 )
+
+// FailureReasons is every value a failed run's failure_reason can hold, in the
+// order help lists them. A failed run can also have none: one ended through the
+// task.cancel RPC, or one still pending when it was given up on.
+var FailureReasons = []string{
+	reasonExitNonzero,
+	reasonTimedOut,
+	reasonStartFailed,
+	reasonSessionLost,
+	reasonExitUnrecorded,
+	reasonBackendUnavailable,
+	reasonCancelled,
+}
 
 type Service struct {
 	Store    *store.Store

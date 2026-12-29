@@ -15,6 +15,13 @@ type GlobalConfig = sharedconfig.ProjectsConfig
 
 type ProjectRef = sharedconfig.ProjectRef
 
+// TaskTypes and TriggerTypes are the closed vocabularies of TaskDef.Type and
+// TriggerDef.Type. Validation, the CLI and its help all read them from here.
+var (
+	TaskTypes    = []string{"bash", "claude"}
+	TriggerTypes = []string{"cron", "file_created"}
+)
+
 type ProjectConfig struct {
 	ID       string                `json:"id"`
 	Tasks    map[string]TaskDef    `json:"tasks"`
