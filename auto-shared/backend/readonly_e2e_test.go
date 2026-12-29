@@ -596,6 +596,49 @@ func TestReadOnlyE2ECompletionContract(t *testing.T) {
 	})
 }
 
+// The herdr adapter with the fake herdr CLI and the real launcher: a read-only
+// run in the primary checkout is a tab in the Project's own Space, never a
+// worktree Space, and the completion contract holds.
+func TestReadOnlyE2EHerdrRun(t *testing.T) {
+	requireReadOnlyE2E(t)
+	f := newROFixture(t)
+	fake := newFakeHerdr(t)
+	var space string
+	fake.edit(func(st *fakeState) {
+		space, _, _ = st.addSpace("project")
+		st.Sources[f.repo] = space
+	})
+	before := f.snapshot()
+	runDir := t.TempDir()
+	script, err := WriteLaunchScript(&LaunchSpec{
+		RunDir:     runDir,
+		WorkDir:    f.repo,
+		Command:    f.wrap(`(: > blocked) 2>/dev/null && exit 9; pwd > "$OUT/cwd"; exit 3`),
+		OutputPath: filepath.Join(runDir, "output.log"),
+		ExitPath:   filepath.Join(runDir, ExitCodeFile),
+	})
+	if err != nil {
+		t.Fatalf("WriteLaunchScript: %v", err)
+	}
+	h := &Herdr{}
+	binding, err := h.Start(t.Context(), &StartSpec{
+		Name: "autowatch-run-1--audit", WorkDir: f.repo, ProjectPath: f.repo, LaunchScript: script, RunDir: runDir, Owner: "proj-a",
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if target, _ := parseHerdrTarget(binding.Target); target.Workspace != space || len(fake.called("worktree", "open")) != 0 {
+		t.Fatalf("target = %+v, want a tab in the Project's Space %s and no worktree Space", target, space)
+	}
+	if st := mustStatus(t, h, binding, runDir); st.State != StatusExited || st.ExitCode == nil || *st.ExitCode != 3 {
+		t.Fatalf("status = %+v, want exited 3", st)
+	}
+	if got := strings.TrimSpace(f.readOut("cwd")); got != f.repo {
+		t.Fatalf("cwd = %q, want %q", got, f.repo)
+	}
+	f.assertUnchanged(before)
+}
+
 // Test 7.
 func TestReadOnlyE2EFailsClosed(t *testing.T) {
 	requireReadOnlyE2E(t)

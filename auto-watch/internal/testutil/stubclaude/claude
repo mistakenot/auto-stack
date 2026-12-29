@@ -17,6 +17,8 @@
 #   succeed               write stub-claude-output.txt in the cwd, exit 0
 #   fail[:CODE]           print output, exit CODE (default 1)
 #   hang                  sleep until killed
+#   write:PATH            write a line to PATH (relative to the cwd) and exit 0,
+#                         or exit 1 with the shell's error if that fails
 #   empty-success         exit 0 having changed nothing
 #   die-silently[:SECS]   after SECS (default 1), SIGKILL the parent wrapper so
 #                         no exit-code file is written
@@ -108,6 +110,11 @@ fail)
 hang)
 	echo "stub claude: hanging until killed"
 	while :; do sleep 1; done
+	;;
+write)
+	printf 'written by stub claude\n' >"$arg" || exit 1
+	echo "stub claude: wrote $arg"
+	exit 0
 	;;
 empty-success)
 	exit 0

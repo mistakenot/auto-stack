@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mistakenot/auto-shared/bus"
@@ -77,10 +78,16 @@ func UnquarantineCommand(projectID, taskID string) string {
 }
 
 // TaskConfigHash identifies the part of a TaskDef whose change means "the
-// failing thing has changed": its type and its command or prompt. Backend and
-// timeout are left out on purpose, so retuning them keeps the streak.
+// failing thing has changed": its type, its command or prompt, and readonly and
+// writable. Backend and timeout are left out on purpose, so retuning them keeps
+// the streak. A TaskDef that is not readonly hashes as it did before that field
+// existed, so an upgrade does not clear stored streaks.
 func TaskConfigHash(task model.TaskDef) string {
-	sum := sha256.Sum256([]byte(task.Type + "\x00" + task.Command + "\x00" + task.Prompt))
+	definition := task.Type + "\x00" + task.Command + "\x00" + task.Prompt
+	if task.Readonly {
+		definition += "\x00readonly\x00" + strings.Join(task.Writable, "\x00")
+	}
+	sum := sha256.Sum256([]byte(definition))
 	return hex.EncodeToString(sum[:])
 }
 

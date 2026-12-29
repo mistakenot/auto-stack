@@ -1,5 +1,5 @@
 ---
-hash: "eb73a1ef"
+hash: "a21e53f3"
 id: "50e72364"
 read_when: "planning autowatch CLI surface and task scheduling behavior"
 summary: "V1 requirements for autowatch — a cron-driven daemon that monitors repositories and launches bash or Claude Code tasks in response."
@@ -132,7 +132,12 @@ A `claude` task with `readonly` runs in the project directory instead of a workt
 }
 ```
 
-> **Not supported yet.** The fields are validated and stored, but the daemon and `autowatch task run` refuse to run a `readonly` task (a daemon run fails with reason `start_failed`). They never fall back to a worktree or to write access.
+A `readonly` run starts only when all of these hold. Otherwise it fails with the reason (`start_failed` in the daemon); it never falls back to a worktree or to write access.
+- This Host can make the repo read-only: Linux, with unprivileged user namespaces allowed. `autowatch doctor` reports it as the `readonly` check once a registered project uses `readonly`.
+- The project directory is the repo's primary checkout and is on the default branch. Uncommitted changes are fine. The branch is checked only at the start: a person can still switch it while the run reads the files.
+- Every `writable` folder exists.
+
+`autowatch run get` shows `readonly` and `writable` for each run.
 
 Rules, each reported as a structured validation error:
 - `readonly` is only for `claude` tasks (`readonly_requires_claude`), and `writable` is only valid with `readonly` (`writable_requires_readonly`).
@@ -227,7 +232,7 @@ Flags:
 - `--claude <prompt>` — Claude Code prompt (mutually exclusive with `--bash`)
 - `--timeout <duration>` — optional Go duration (e.g. `30m`, `2h`) bounding each run; must be greater than zero. Default 2h.
 - `--backend <name>` — optional execution Backend; must name a registered Backend. Default `tmux`.
-- `--readonly` — `claude` tasks only: run in the project directory with the repo read-only. Not supported yet: runs are refused (see Task types).
+- `--readonly` — `claude` tasks only: run in the project directory with the repo read-only. Starts only on the default branch (see Task types).
 - `--writable <folder>` — a folder in the repo a `--readonly` task may write to; repeat for more. The value is trimmed and normalised (`docs/` is stored as `docs`).
 
 Exactly one of `--bash` or `--claude` must be provided. Overwrites if the task ID already exists: the TaskDef is replaced whole, so a `--timeout`, `--backend`, `--readonly` or `--writable` that is not repeated goes back to its default. An invalid value for any of them fails with an error naming the flag and writes nothing.
@@ -241,7 +246,7 @@ autowatch task run --id run-etl
 ```
 
 For `bash` tasks: executes the command in the project directory, streams output.
-For `claude` tasks: creates a worktree, starts Claude Code, blocks until complete. A `readonly` task is refused (not supported yet).
+For `claude` tasks: creates a worktree, starts Claude Code, blocks until complete. A `readonly` task runs in the project directory instead, with the same checks and the same read-only launcher as a scheduled run. The task definition is validated first.
 
 ### `autowatch task list`
 

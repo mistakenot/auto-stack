@@ -3,11 +3,14 @@ package cli_test
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/mistakenot/auto-watch/internal/config"
+	"github.com/mistakenot/auto-watch/internal/model"
 	"github.com/mistakenot/auto-watch/internal/testutil"
 )
 
@@ -118,23 +121,60 @@ func TestTaskCreateRejectsBadReadonlyFlags(t *testing.T) {
 	}
 }
 
-// TestTaskRunRefusesReadonly: until readonly runs are supported, `task run`
-// refuses rather than starting the agent with write access in a worktree.
-func TestTaskRunRefusesReadonly(t *testing.T) {
-	env, repoRoot := initReadonlyRepo(t)
-	marker := filepath.Join(env.Home, "claude-ran")
-	env.WriteExecutable("claude", "#!/bin/sh\ntouch '"+marker+"'\n")
-	if _, stderr, code := env.RunCLI(repoRoot, "task", "create", "--id", "triage", "--claude", "/triage", "--readonly"); code != 0 {
-		t.Fatalf("task create failed: %s", stderr)
+// TestTaskRunRefusesUnsafeStart: `task run` makes the same checks as the
+// daemon, and validates the TaskDef first, so a hand-edited project config
+// cannot start an agent somewhere it was not meant to run. claude is never
+// started and no worktree is made.
+func TestTaskRunRefusesUnsafeStart(t *testing.T) {
+	readonly := model.TaskDef{Type: "claude", Prompt: "/triage", Readonly: true}
+	missing := readonly
+	missing.Writable = []string{"docs/reports"}
+	cases := []struct {
+		name  string
+		task  model.TaskDef
+		setup func(env *testutil.Env, repoRoot string)
+		want  []string
+	}{
+		{"writable without readonly", model.TaskDef{Type: "claude", Prompt: "/triage", Writable: []string{"docs"}}, nil, []string{"writable is only valid on a readonly task"}},
+		{"readonly bash", model.TaskDef{Type: "bash", Command: "claude", Readonly: true}, nil, []string{"readonly is only for claude tasks"}},
+		{"writable folder missing", missing, nil, []string{`"docs/reports"`, "does not exist"}},
+		{"another branch", readonly, func(_ *testutil.Env, repoRoot string) {
+			if out, err := exec.Command("git", "-C", repoRoot, "switch", "-q", "-c", "feature").CombinedOutput(); err != nil {
+				t.Fatalf("git switch: %v\n%s", err, out)
+			}
+		}, []string{`"feature"`, `"main"`}},
+		{"no namespaces", readonly, func(env *testutil.Env, _ string) {
+			env.WriteExecutable("unshare", "#!/bin/sh\necho 'unshare: not permitted' >&2\nexit 1\n")
+		}, []string{"unshare: not permitted"}},
 	}
-	_, stderr, code := env.RunCLI(repoRoot, "task", "run", "--id", "triage")
-	if code == 0 || !strings.Contains(stderr, "not supported yet") {
-		t.Fatalf("task run: code %d stderr %q, want a refusal saying not supported yet", code, stderr)
-	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatalf("claude was started (stat err %v)", err)
-	}
-	if _, err := os.Stat(filepath.Join(repoRoot, ".auto", "watch", "worktrees")); !os.IsNotExist(err) {
-		t.Fatalf("a worktree dir was created (stat err %v)", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, repoRoot := initReadonlyRepo(t)
+			marker := filepath.Join(env.Home, "claude-ran")
+			env.WriteExecutable("claude", "#!/bin/sh\ntouch '"+marker+"'\n")
+			cfg := readProjectConfig(t, repoRoot)
+			cfg.Tasks = map[string]model.TaskDef{"triage": tc.task}
+			if err := config.SaveProjectConfig(repoRoot, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if tc.setup != nil {
+				tc.setup(env, repoRoot)
+			}
+			_, stderr, code := env.RunCLI(repoRoot, "task", "run", "--id", "triage")
+			if code == 0 {
+				t.Fatal("task run succeeded, want a refusal")
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("stderr = %q, want it to contain %q", stderr, want)
+				}
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("claude was started (stat err %v)", err)
+			}
+			if _, err := os.Stat(filepath.Join(repoRoot, ".auto", "watch", "worktrees")); !os.IsNotExist(err) {
+				t.Fatalf("a worktree dir was created (stat err %v)", err)
+			}
+		})
 	}
 }

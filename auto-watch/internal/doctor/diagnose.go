@@ -98,6 +98,9 @@ func Diagnose(ctx context.Context, opts *Options) Report {
 		checkDaemonProcess(lockHeld, lockErr),
 		checkHeartbeat(now, lockHeld),
 	)
+	if check, used := checkReadonly(ctx); used {
+		checks = append(checks, check)
+	}
 
 	report := Report{Status: "ok", Checks: checks}
 	if HasFailures(checks) {
